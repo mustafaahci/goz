@@ -6,13 +6,16 @@
 //! one-shot bootstrap and prints stats; `install`/`uninstall` register the
 //! auto-start Windows service.
 
-// Thread-caching allocator: the query path allocates a path buffer per hit, so a
-// broad query is millions of small allocations that the Windows default heap
-// serializes. See the workspace Cargo.toml note.
+// Thread-caching allocator for small blocks: the query path allocates a path
+// buffer per hit, so a broad query is millions of small allocations that the
+// Windows default heap serializes (see the workspace Cargo.toml note). Large
+// blocks, the index's columns, are whole pages of their own (see `alloc`).
 #[cfg(windows)]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: alloc::GozdAlloc = alloc::GozdAlloc;
 
+#[cfg(windows)]
+mod alloc;
 #[cfg(windows)]
 mod bootstrap;
 #[cfg(windows)]

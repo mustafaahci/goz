@@ -42,6 +42,8 @@ mod links;
 #[cfg(windows)]
 mod number_format;
 #[cfg(windows)]
+mod pages;
+#[cfg(windows)]
 mod pipe_sd;
 #[cfg(windows)]
 mod pipe_trust;
@@ -77,6 +79,8 @@ pub use console::{ansi_to_string, ctrl_c_flag, persistent_handler, pipe_client_p
 pub use device_notify::{DeviceEvent, DeviceNotification};
 #[cfg(windows)]
 pub use number_format::{NumberFormat, number_format};
+#[cfg(windows)]
+pub use pages::{PAGE_BYTES, PAGES_ALIGN, decommit_tail, map_pages, unmap_pages};
 #[cfg(windows)]
 pub use time_zone::{TimeZone, first_day_of_week, short_date_order};
 #[cfg(windows)]

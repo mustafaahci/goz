@@ -47,6 +47,43 @@ const MAX_CONNECTIONS: usize = 64;
 /// is ~[`PAGE_ROWS`] rows (~450 KB), so the backlog bounds a full export's
 /// buffered bytes at ~2 MB where it used to buffer the entire response.
 const QUERY_PAGE_BACKLOG: usize = 4;
+
+/// Page buffers the pipe writer is done with, for the encoder to fill again.
+/// A page is ~450 KB, past the size gozd's allocator hands out as whole pages
+/// of its own (see `alloc`), so a fresh buffer per page cost a map, a
+/// zero-fill of every page and an unmap; a multi-million-row export is
+/// hundreds of pages. Shared by every query and capped at the backlog, so at
+/// most ~2 MB stays here between queries.
+static PAGE_BUFFERS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+/// The room a page buffer starts with: ~96 bytes a row covers a typical path
+/// and fields without a mid-page regrow.
+const PAGE_BUFFER_BYTES: usize = PAGE_ROWS as usize * 96 + 64;
+
+/// An empty page buffer, reused when one is free.
+fn page_buffer() -> Vec<u8> {
+    let reused = PAGE_BUFFERS.lock().ok().and_then(|mut free| free.pop());
+    match reused {
+        Some(mut buf) => {
+            buf.clear();
+            buf
+        }
+        None => Vec::with_capacity(PAGE_BUFFER_BYTES),
+    }
+}
+
+/// Returns a written page's buffer for reuse. One that grew well past the
+/// usual page (very long paths) is freed instead, so the pool never pins it.
+fn recycle_page(page: Vec<u8>) {
+    if page.capacity() > 2 * PAGE_BUFFER_BYTES {
+        return;
+    }
+    if let Ok(mut free) = PAGE_BUFFERS.lock()
+        && free.len() < QUERY_PAGE_BACKLOG
+    {
+        free.push(page);
+    }
+}
 /// Idle/half-open connections are dropped after this long with no request, so a
 /// connected-but-silent client cannot block a task forever. The one-shot CLI
 /// client always writes immediately after connecting, well within this window.
@@ -541,6 +578,7 @@ async fn relay_pages(
                 if let Err(e) = write_reply(server, &page).await {
                     break RelayEnd::WriteFailed(e);
                 }
+                recycle_page(page);
                 writing += write.elapsed();
                 first_written.get_or_insert_with(|| received.elapsed());
             }
@@ -783,9 +821,8 @@ fn stream_query_binary(
         timing.page_lock_wait += waiting.elapsed();
         let building = Instant::now();
         // Frame = 4-byte LE length placeholder + payload, both backfilled once
-        // the rows are in (the count is known only then). ~96 bytes/row covers
-        // a typical path + fields without a mid-page regrow.
-        let mut out = Vec::with_capacity(page * 96 + 64);
+        // the rows are in (the count is known only then).
+        let mut out = page_buffer();
         out.extend_from_slice(&[0u8; 4]);
         let header_at = out.len();
         push_results_header(
