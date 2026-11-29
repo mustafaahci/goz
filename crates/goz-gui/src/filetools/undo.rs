@@ -494,7 +494,13 @@ pub fn menu_label(redo: bool, action: Option<Action>) -> String {
     let verb = if redo { "&Redo" } else { "&Undo" };
     let key = if redo { "Ctrl+Y" } else { "Ctrl+Z" };
     match action {
-        Some(a) => format!("{verb} {}\t{key}", a.label()),
+        Some(a) => format!(
+            "{}\t{key}",
+            crate::text::fmt(
+                if redo { "&Redo {}" } else { "&Undo {}" },
+                &[&crate::text::tr(a.label())]
+            )
+        ),
         None => format!("{verb}\t{key}"),
     }
 }
@@ -503,27 +509,31 @@ pub fn menu_label(redo: bool, action: Option<Action>) -> String {
 /// to b.txt", "Undo Move of 3 items".
 pub fn describe(verb: &str, rec: &Record) -> String {
     let name = |p: &[u16]| String::from_utf16_lossy(name_of(p));
+    let verb = crate::text::tr(verb);
+    let action = crate::text::tr(rec.action.label());
+    let fmt = crate::text::fmt;
     match (rec.items.as_slice(), rec.action) {
-        ([one], Action::Rename) => {
-            format!("{verb} Rename of {} to {}", name(&one.from), name(&one.to))
-        }
-        ([one], Action::NewFolder) => format!("{verb} New Folder {}", name(&one.to)),
-        ([one], Action::CreateShortcut) => {
-            format!("{verb} Create Shortcut {}", name(&one.to))
-        }
-        ([one], Action::Delete | Action::SetFileTime) => {
-            format!("{verb} {} of {}", rec.action.label(), name(&one.from))
-        }
-        ([one], _) => format!(
-            "{verb} {} of {} to {}",
-            rec.action.label(),
-            name(&one.from),
-            String::from_utf16_lossy(parent(&one.to).unwrap_or(&[]))
+        ([one], Action::Rename) => fmt(
+            "{} Rename of {} to {}",
+            &[&verb, &name(&one.from), &name(&one.to)],
         ),
-        (items, _) => format!(
-            "{verb} {} of {} items",
-            rec.action.label(),
-            crate::format::grouped(items.len() as u64)
+        ([one], Action::NewFolder) => fmt("{} New Folder {}", &[&verb, &name(&one.to)]),
+        ([one], Action::CreateShortcut) => fmt("{} Create Shortcut {}", &[&verb, &name(&one.to)]),
+        ([one], Action::Delete | Action::SetFileTime) => {
+            fmt("{} {} of {}", &[&verb, &action, &name(&one.from)])
+        }
+        ([one], _) => fmt(
+            "{} {} of {} to {}",
+            &[
+                &verb,
+                &action,
+                &name(&one.from),
+                &String::from_utf16_lossy(parent(&one.to).unwrap_or(&[])),
+            ],
+        ),
+        (items, _) => fmt(
+            "{} {} of {} items",
+            &[&verb, &action, &crate::format::grouped(items.len() as u64)],
         ),
     }
 }

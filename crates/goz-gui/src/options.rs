@@ -396,7 +396,7 @@ pub fn fill_combo<T: Copy + PartialEq>(page: HWND, id: u16, items: &[(T, &str)],
     let list = item(page, id);
     combo::reset(list);
     for (_, label) in items {
-        combo::add(list, label);
+        combo::add(list, crate::text::tr(label));
     }
     select_combo(page, id, items, current);
 }
@@ -604,7 +604,7 @@ impl Dialog {
                 if under { parent } else { None },
                 tv::After::Last,
                 item,
-                Some(held.page.name()),
+                Some(crate::text::tr(held.page.name())),
             );
             held.item.set(h);
             if !under {
@@ -756,7 +756,7 @@ impl Dialog {
             }
         }
         let dlg = self.frame.get();
-        tab::set_text(ctrl(dlg, TAB), 0, held.page.name());
+        tab::set_text(ctrl(dlg, TAB), 0, crate::text::tr(held.page.name()));
         win::invalidate(ctrl(dlg, TAB), None, true);
     }
 
@@ -789,6 +789,7 @@ impl Dialog {
         }
         let mut problems = Vec::new();
         let mut any = false;
+        let language = crate::text::lang();
         for held in &self.pages {
             let h = held.hwnd.get();
             if h.is_null() || !held.dirty.replace(false) {
@@ -806,7 +807,40 @@ impl Dialog {
         if look != self.look.get() {
             self.retheme(look);
         }
+        // General's Language was changed: this dialog says the new language
+        // too (its pages are made again from what was just applied).
+        if crate::text::lang() != language {
+            self.relanguage();
+        }
         true
+    }
+
+    /// The interface's language changed while the dialog is open: its
+    /// title, its buttons, the tree and the tab say the new language, and
+    /// the pages are made again (they were applied before this).
+    fn relanguage(self: &Rc<Self>) {
+        let dlg = self.frame.get();
+        win::set_text(dlg, crate::text::tr("Options"));
+        for (id, label) in [(OK, "OK"), (CANCEL, "Cancel"), (APPLY, "&Apply")] {
+            win::set_text(item(dlg, id), crate::text::tr(label));
+        }
+        for held in &self.pages {
+            if let Some(h) = held.item.get() {
+                tv::set_text(h, crate::text::tr(held.page.name()));
+            }
+            let h = held.hwnd.get();
+            if !h.is_null() {
+                win::destroy(h);
+                held.hwnd.set(core::ptr::null_mut());
+            }
+            held.dirty.set(false);
+        }
+        let current = self.current.get();
+        self.current.set(None);
+        if let Some(i) = current {
+            self.show_page(i);
+        }
+        win::invalidate(dlg, None, true);
     }
 
     fn retheme(&self, look: Look) {
@@ -1036,7 +1070,7 @@ fn paint_dark_tab(hwnd: HWND, d: &Dialog) {
         .get()
         .map(|i| d.pages[i].page.name())
         .unwrap_or_default();
-    let text: Vec<u16> = name.encode_utf16().collect();
+    let text: Vec<u16> = crate::text::tr(name).encode_utf16().collect();
     let _font = Selected::of(hdc, win::font(hwnd));
     gdi::set_bk_mode(hdc, TRANSPARENT as i32);
     gdi::set_text_color(hdc, pal.fg);

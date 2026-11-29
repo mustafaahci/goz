@@ -80,80 +80,87 @@ fn megabytes(bytes: u64) -> String {
 pub fn text(f: &Facts, os: &str, memory: Option<(u64, u64)>) -> String {
     let mut lines = vec![
         concat!("goz-gui ", env!("CARGO_PKG_VERSION"), " (x64)").to_owned(),
-        format!("OS:\t{os}"),
+        crate::text::fmt("OS:\t{}", &[&os]),
     ];
     let speaks = goz_core::proto::PROTO_VERSION;
     lines.push(match &f.gozd {
-        Some((server, proto)) => {
-            format!("gozd:\t{server}, protocol {proto} (goz-gui speaks {speaks})")
-        }
-        None => format!("gozd:\tnot reached yet (goz-gui speaks protocol {speaks})"),
+        Some((server, proto)) => crate::text::fmt(
+            "gozd:\t{}, protocol {} (goz-gui speaks {})",
+            &[&server, &proto, &speaks],
+        ),
+        None => crate::text::fmt(
+            "gozd:\tnot reached yet (goz-gui speaks protocol {})",
+            &[&speaks],
+        ),
     });
-    lines.push(format!(
+    lines.push(crate::text::fmt(
         "Search syntax:\t{}",
-        if f.boolean_syntax {
+        &[&crate::text::tr(if f.boolean_syntax {
             "OR, NOT and groups (Everything 1.5's)"
         } else {
             "goz's first syntax (no OR, NOT or groups)"
-        }
+        })],
     ));
-    lines.push(format!(
+    lines.push(crate::text::fmt(
         "gozd features:\t{}",
-        if f.features.is_empty() {
-            "none listed (a gozd before goz 0.7)".to_owned()
+        &[&if f.features.is_empty() {
+            crate::text::tr("none listed (a gozd before goz 0.7)").to_owned()
         } else {
             f.features.join(", ")
-        }
+        }],
     ));
-    lines.push(format!(
+    lines.push(crate::text::fmt(
         "Live updates:\t{}",
-        if f.watching {
+        &[&crate::text::tr(if f.watching {
             "gozd's watch (pushed)"
         } else {
             "polling"
-        }
+        })],
     ));
-    lines.push(format!("Command line:\t{}", f.command_line));
-    lines.push(format!("Binary:\t{}", f.exe));
+    lines.push(crate::text::fmt("Command line:\t{}", &[&f.command_line]));
+    lines.push(crate::text::fmt("Binary:\t{}", &[&f.exe]));
     let source = match f.data_source {
         Some(Source::Variable) => " (GOZ_GUI_DATA_DIR)",
         Some(Source::Portable) => " (portable: app_data=0 in the goz-gui.ini beside the exe)",
         Some(Source::AppData) => " (%APPDATA%)",
         None => "",
     };
-    lines.push(format!(
-        "Data folder:\t{}{source}",
-        f.data_dir
-            .as_deref()
-            .unwrap_or("(none: Windows did not say where AppData is)")
+    lines.push(crate::text::fmt(
+        "Data folder:\t{}{}",
+        &[
+            &f.data_dir.as_deref().map_or_else(
+                || crate::text::tr("(none: Windows did not say where AppData is)"),
+                |d| d,
+            ),
+            &crate::text::tr(source),
+        ],
     ));
     lines.push(match &f.instance {
-        Some(name) => format!("Instance:\t{name} ({})", f.instance_key),
-        None => format!("Instance:\t{}", f.instance_key),
+        Some(name) => crate::text::fmt("Instance:\t{} ({})", &[&name, &f.instance_key]),
+        None => crate::text::fmt("Instance:\t{}", &[&f.instance_key]),
     });
-    lines.push(format!(
+    lines.push(crate::text::fmt(
         "DPI:\t{} ({} %), zoom {} %",
-        f.dpi,
-        f.dpi * 100 / 96,
-        f.zoom
+        &[&f.dpi, &(f.dpi * 100 / 96), &f.zoom],
     ));
-    lines.push(format!(
+    lines.push(crate::text::fmt(
         "Theme:\t{} (View > Theme: {})",
-        if f.dark { "Dark" } else { "Light" },
-        f.theme_setting
+        &[
+            &crate::text::tr(if f.dark { "Dark" } else { "Light" }),
+            &crate::text::tr(f.theme_setting),
+        ],
     ));
     if let Some((private, working)) = memory {
-        lines.push(format!(
+        lines.push(crate::text::fmt(
             "Memory:\t{} private, {} working set",
-            megabytes(private),
-            megabytes(working)
+            &[&megabytes(private), &megabytes(working)],
         ));
     }
     if let Some(list) = &f.file_list {
-        lines.push(format!("File list:\t{list}"));
+        lines.push(crate::text::fmt("File list:\t{}", &[&list]));
     }
     lines.push(String::new());
-    lines.push("Config:".into());
+    lines.push(crate::text::tr("Config:").into());
     for (k, v) in &f.config {
         lines.push(format!("{k}={v}"));
     }

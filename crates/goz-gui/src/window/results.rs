@@ -215,23 +215,28 @@ fn partial_note(act: Act, done: usize, selected: usize) -> Option<String> {
     if done >= selected {
         return None;
     }
-    let of = format!(
+    let of = crate::text::fmt(
         "{} of {} items",
-        format::grouped(done as u64),
-        format::grouped(selected as u64)
+        &[
+            &format::grouped(done as u64),
+            &format::grouped(selected as u64),
+        ],
     );
     let what = match act {
-        Act::Open => format!("Opened {of}"),
-        Act::OpenPath => format!("Opened the path of {of}"),
-        Act::RunAs => format!("Ran {of} as administrator"),
-        Act::Properties => format!("Showing the properties of {of}"),
-        Act::Copy => format!("Copied {of}"),
-        Act::Cut => format!("Cut {of}"),
-        Act::Delete => format!("Deleting {of}"),
-        Act::Drag => format!("Dragged {of}"),
-        Act::Command => format!("Ran the command on {of}"),
+        Act::Open => "Opened {}",
+        Act::OpenPath => "Opened the path of {}",
+        Act::RunAs => "Ran {} as administrator",
+        Act::Properties => "Showing the properties of {}",
+        Act::Copy => "Copied {}",
+        Act::Cut => "Cut {}",
+        Act::Delete => "Deleting {}",
+        Act::Drag => "Dragged {}",
+        Act::Command => "Ran the command on {}",
     };
-    Some(format!("{what}; scroll to load the rest"))
+    Some(crate::text::fmt(
+        "{}; scroll to load the rest",
+        &[&crate::text::fmt(what, &[&of])],
+    ))
 }
 
 /// Why an action that waited for its rows did not run: the user went to
@@ -263,24 +268,26 @@ fn held_back(then: Then, front: bool, quiet: bool, copied: bool) -> Option<&'sta
 /// none.
 fn moved_note(n: usize) -> Option<String> {
     (n > 0).then(|| {
-        let (items, were) = if n == 1 {
-            ("item", "was")
+        if n == 1 {
+            crate::text::fmt(
+                "The results changed: 1 selected item moved, was deselected and left out",
+                &[],
+            )
         } else {
-            ("items", "were")
-        };
-        format!(
-            "The results changed: {} selected {items} moved, {were} deselected and left out",
-            format::grouped(n as u64)
-        )
+            crate::text::fmt(
+                "The results changed: {} selected items moved, were deselected and left out",
+                &[&format::grouped(n as u64)],
+            )
+        }
     })
 }
 
 /// The question asked before opening `n` things at once, if `n` is many.
 fn many_question(n: usize) -> Option<String> {
     (n > MANY).then(|| {
-        format!(
+        crate::text::fmt(
             "Are you sure you want to open {} items?",
-            format::grouped(n as u64)
+            &[&format::grouped(n as u64)],
         )
     })
 }
@@ -342,9 +349,9 @@ impl App {
         }
         // Until the action runs: no timer takes it away.
         win::kill_timer(self.hwnd, TIMER_NOTE);
-        *self.note.borrow_mut() = Some(format!(
+        *self.note.borrow_mut() = Some(crate::text::fmt(
             "Loading {} selected items...",
-            format::grouped(selected as u64)
+            &[&format::grouped(selected as u64)],
         ));
         self.invalidate_status();
         self.set_busy(Busy::Background);
@@ -381,7 +388,7 @@ impl App {
         self.clear_note();
         if self.model.borrow().shown == fetching.epoch {
             if let Err(why) = self.may_run(&fetching) {
-                self.show_note(why.into());
+                self.show_note(crate::text::tr(why).into());
             } else {
                 // Out of every cell: the action may pump messages (a menu,
                 // a question), and must not fetch again.
@@ -625,7 +632,7 @@ impl App {
     /// A copy found the clipboard taken: says so, as nothing changed on it
     /// and a paste would bring back whatever was copied before.
     fn copy_failed(&self) {
-        self.show_note(clipboard::BUSY.into());
+        self.show_note(crate::text::tr(clipboard::BUSY).into());
         sys::beep(MB_ICONWARNING);
     }
 

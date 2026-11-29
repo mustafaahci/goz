@@ -5,9 +5,10 @@
 
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Globalization::{
-    COMPARESTRING_RESULT, CP_ACP, CPINFO, CompareStringOrdinal, GetCPInfo, GetDateFormatEx,
-    GetLocaleInfoEx, GetTimeFormatEx, IsDBCSLeadByteEx, LCMAP_UPPERCASE, LCMapStringEx,
-    LOCALE_NAME_INVARIANT, MultiByteToWideChar, NORM_FORM, NormalizeString, WideCharToMultiByte,
+    COMPARESTRING_RESULT, CP_ACP, CPINFO, CompareStringEx, CompareStringOrdinal, GetCPInfo,
+    GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, GetUserDefaultUILanguage, IsDBCSLeadByteEx,
+    LCMAP_UPPERCASE, LCMapStringEx, LOCALE_NAME_INVARIANT, MultiByteToWideChar, NORM_FORM,
+    NORM_IGNORECASE, NormalizeString, WideCharToMultiByte,
 };
 use windows_sys::Win32::UI::Shell::StrCmpLogicalW;
 
@@ -52,6 +53,29 @@ pub fn compare_ordinal(a: &[u16], b: &[u16], ignore_case: bool) -> COMPARESTRING
             super::units_ptr(b),
             len_i32(b.len()),
             ignore_case.into(),
+        )
+    }
+}
+
+/// `a` against `b` as the user's locale sorts text, case aside
+/// (CompareStringEx with NORM_IGNORECASE), which is the order a sorted
+/// list box or combo box keeps its items in: CSTR_LESS_THAN, CSTR_EQUAL or
+/// CSTR_GREATER_THAN, 0 when it failed.
+pub fn compare_user_ignore_case(a: &[u16], b: &[u16]) -> COMPARESTRING_RESULT {
+    // SAFETY: a null locale name is LOCALE_NAME_USER_DEFAULT; two buffers,
+    // each read for its own length; no version information, nothing
+    // reserved.
+    unsafe {
+        CompareStringEx(
+            core::ptr::null(),
+            NORM_IGNORECASE,
+            super::units_ptr(a),
+            len_i32(a.len()),
+            super::units_ptr(b),
+            len_i32(b.len()),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
         )
     }
 }
@@ -144,6 +168,13 @@ pub fn code_page_info(cp: u32) -> Option<CPINFO> {
 pub fn is_dbcs_lead_byte(cp: u32, byte: u8) -> bool {
     // SAFETY: no pointers.
     unsafe { IsDBCSLeadByteEx(cp, byte) != 0 }
+}
+
+/// The user's UI language (GetUserDefaultUILanguage): a LANGID, whose
+/// primary language is its low 10 bits (LANG_CHINESE is 0x04).
+pub fn user_ui_language() -> u16 {
+    // SAFETY: no pointers.
+    unsafe { GetUserDefaultUILanguage() }
 }
 
 /// GetLocaleInfoEx of the user's locale for `kind` into `buf`: the units

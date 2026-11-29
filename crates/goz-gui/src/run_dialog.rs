@@ -286,7 +286,7 @@ impl Dlg<'_> {
                 cx: width * dpi / 96,
                 ..Default::default()
             };
-            lv::insert_column(list, i as i32, col, Some(title));
+            lv::insert_column(list, i as i32, col, Some(crate::text::tr(title)));
         }
         // The list outlives the box (both go with the dialog), and the
         // subclass goes with the box.
@@ -583,7 +583,7 @@ impl Dlg<'_> {
             }
             Err(why) => warn(
                 dlg,
-                &format!("{} could not be imported: {why}.", path.display()),
+                &crate::text::fmt("{} could not be imported: {}.", &[&path.display(), &why]),
             ),
         }
     }
@@ -610,9 +610,9 @@ impl Dlg<'_> {
             // merge's back.
             warn(
                 dlg,
-                &format!(
+                &crate::text::fmt(
                     "{} is goz-gui's own file. Export the run history to another file or folder.",
-                    path.display()
+                    &[&path.display()],
                 ),
             );
             return;
@@ -631,9 +631,9 @@ impl Dlg<'_> {
         if let Err(e) = store::file::write_once(&path, text.as_bytes()) {
             warn(
                 dlg,
-                &format!(
-                    "The run history could not be exported to {}: {e}",
-                    path.display()
+                &crate::text::fmt(
+                    "The run history could not be exported to {}: {}",
+                    &[&path.display(), &e],
                 ),
             );
         }

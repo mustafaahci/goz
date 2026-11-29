@@ -195,7 +195,7 @@ impl App {
         let cmd = {
             use win::menu::{By, NewItem};
             let m = win::menu::create_popup();
-            let command = |id: u16, text| NewItem::command(u32::from(id), text);
+            let command = |id: u16, text| NewItem::command(u32::from(id), crate::text::tr(text));
             win::menu::append(m, &command(menu::TRAY_SHOW, "&Show Window"));
             win::menu::append(m, &NewItem::separator());
             win::menu::append(m, &command(menu::OPTIONS, "&Options..."));

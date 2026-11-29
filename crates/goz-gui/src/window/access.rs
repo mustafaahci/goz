@@ -132,7 +132,7 @@ impl App {
         // The filter bar.
         if self.filter_bar.get() {
             let mut p = Part::new("Filter", a11y::ROLE_COMBOBOX, self.filter_rc.get());
-            p.value = Some(self.opts.get().filter.title().to_owned());
+            p.value = Some(self.opts.get().filter.display_title().to_owned());
             out.push(p);
         }
         // The status bar: the bar with all its text, each text, and the
@@ -182,7 +182,7 @@ impl Source for App {
         match kind {
             Kind::Main => None,
             Kind::Pane(code) => crate::dock::PaneId::from_code(code)
-                .map(|id| (id.title().to_owned(), a11y::ROLE_PANE)),
+                .map(|id| (crate::text::tr(id.title()).to_owned(), a11y::ROLE_PANE)),
         }
     }
 

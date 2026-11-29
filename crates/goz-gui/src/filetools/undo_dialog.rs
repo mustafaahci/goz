@@ -98,7 +98,7 @@ pub fn rows(records: &[Record]) -> Vec<Row> {
         for (i, it) in rec.items.iter().enumerate() {
             let (new_name, new_path) = match rec.action {
                 // Its place in the Recycle Bin is the bin's own business.
-                Action::Delete => (String::new(), "Recycle Bin".to_owned()),
+                Action::Delete => (String::new(), crate::text::tr("Recycle Bin").to_owned()),
                 _ => (name(&it.to), folder(&it.to)),
             };
             out.push(Row {
@@ -138,7 +138,7 @@ pub fn view(
         let (a, b) = (&all[x], &all[y]);
         let order = match column {
             0 => a.date.cmp(&b.date),
-            1 => a.action.label().cmp(b.action.label()),
+            1 => crate::text::tr(a.action.label()).cmp(crate::text::tr(b.action.label())),
             c => {
                 let c = usize::from(c - 2).min(3);
                 a.cells[c].to_lowercase().cmp(&b.cells[c].to_lowercase())
@@ -252,7 +252,9 @@ impl Dlg<'_> {
         // A themed list redraws for each item added (a few ms each): filled
         // unseen, as the dialog is not shown yet.
         win::set_redraw(actions, false);
-        for label in std::iter::once("All actions").chain(Action::ALL.iter().map(|a| a.label())) {
+        for label in std::iter::once(crate::text::tr("All actions"))
+            .chain(Action::ALL.iter().map(|a| crate::text::tr(a.label())))
+        {
             combo::add(actions, label);
         }
         combo::set_cur_sel(actions, 0);
@@ -339,9 +341,9 @@ impl Dlg<'_> {
         }
         win::invalidate(list, None, true);
         let count = if n == 1 {
-            "1 item".to_owned()
+            crate::text::tr("1 item").to_owned()
         } else {
-            format!("{} items", crate::format::grouped(n as u64))
+            crate::text::fmt("{} items", &[&crate::format::grouped(n as u64)])
         };
         win::set_text(item(dlg, ID_COUNT), &count);
         self.update_buttons(dlg);
@@ -434,7 +436,7 @@ impl Dlg<'_> {
                     crate::format::date(r.date as i64, &mut out);
                     out
                 }
-                (Some(r), 1) => r.action.label().encode_utf16().collect(),
+                (Some(r), 1) => crate::text::tr(r.action.label()).encode_utf16().collect(),
                 (Some(r), c @ 2..=5) => r.cells[(c - 2) as usize].encode_utf16().collect(),
                 _ => Vec::new(),
             }

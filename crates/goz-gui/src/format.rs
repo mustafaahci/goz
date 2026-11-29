@@ -74,7 +74,9 @@ pub fn size_as(bytes: u64, f: SizeFormat) -> String {
     }
 }
 
-/// A byte count in the largest unit that keeps it readable: `215 MB`.
+/// A byte count in the largest unit that keeps it readable: `215 MB`, as
+/// Index Status shows it (under 1 KB, `bytes` is in the interface's
+/// language).
 pub fn size_short(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -84,7 +86,7 @@ pub fn size_short(bytes: u64) -> String {
         unit += 1;
     }
     if unit == 0 {
-        format!("{bytes} bytes")
+        crate::text::fmt("{} bytes", &[&bytes])
     } else if value < 10.0 {
         format!("{value:.1} {}", UNITS[unit])
     } else {
@@ -98,6 +100,17 @@ pub fn size_short(bytes: u64) -> String {
 /// Under 1 KB it is whole bytes.
 pub fn size_auto(bytes: u64) -> String {
     size_auto_with(bytes, decimal())
+}
+
+/// [`size_auto`] as the interface shows it, the status bar's and the
+/// preview's: under 1 KB, `byte` and `bytes` are in its language. (The
+/// list's Size cells, and the text copied from them, stay [`size_auto`].)
+pub fn size_auto_shown(bytes: u64) -> String {
+    if bytes < 1024 {
+        crate::text::fmt(if bytes == 1 { "{} byte" } else { "{} bytes" }, &[&bytes])
+    } else {
+        size_auto(bytes)
+    }
 }
 
 fn size_auto_with(bytes: u64, decimal: &str) -> String {
@@ -229,6 +242,16 @@ mod tests {
             }
             n = n * 3 + 7;
         }
+    }
+
+    #[test]
+    fn a_shown_size_is_the_auto_size_in_english() {
+        for n in [0, 1, 2, 512, 1023, 1024, 89_344, u64::MAX] {
+            assert_eq!(size_auto_shown(n), size_auto(n), "{n} bytes");
+        }
+        let zh = |s| crate::text::tr_in(crate::text::Lang::ZhCn, s);
+        assert_eq!(zh("{} byte"), "{} 字节");
+        assert_eq!(zh("{} bytes"), "{} 字节");
     }
 
     #[test]

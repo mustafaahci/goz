@@ -3,8 +3,8 @@
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_DELETESTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SELECTSTRING, CB_SETCURSEL,
-    CB_SETEDITSEL,
+    CB_ADDSTRING, CB_DELETESTRING, CB_GETCOUNT, CB_GETCURSEL, CB_INSERTSTRING, CB_RESETCONTENT,
+    CB_SELECTSTRING, CB_SETCURSEL, CB_SETEDITSEL,
 };
 
 fn send_int(c: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -18,6 +18,19 @@ pub fn add(c: HWND, text: &str) -> i32 {
     // SAFETY: a NUL-terminated string read (or, for a list without strings,
     // kept as a number) during the call.
     unsafe { super::send_raw(c, CB_ADDSTRING, 0, z.as_ptr() as isize) as i32 }
+}
+
+/// Inserts `text` at `i` (-1: at the end), even in a sorted list; its
+/// index (CB_ERR -1 or CB_ERRSPACE -2 if not).
+pub fn insert(c: HWND, i: i32, text: &str) -> i32 {
+    let z = super::wz(text);
+    // SAFETY: as in `add`.
+    unsafe { super::send_raw(c, CB_INSERTSTRING, i as isize as usize, z.as_ptr() as isize) as i32 }
+}
+
+/// How many items the list has (CB_ERR if `c` is no combo box).
+pub fn count(c: HWND) -> i32 {
+    send_int(c, CB_GETCOUNT, 0, 0) as i32
 }
 
 /// Deletes item `i`; how many are left (CB_ERR if there was none).

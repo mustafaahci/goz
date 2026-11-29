@@ -574,9 +574,9 @@ pub fn measured(window: HWND, which: Which, list: HWND, was: Place) -> Place {
         let n = header::item_count(lv::header(list));
         let n = n.min(place.columns.len());
         let at = lv::column_order(list, n);
-        for i in 0..n {
+        for (i, column) in place.columns[..n].iter_mut().enumerate() {
             let width = lv::column_width(list, i as i32);
-            place.columns[i].width = unscale(width, dpi).clamp(0, MAX_WIDTH);
+            column.width = unscale(width, dpi).clamp(0, MAX_WIDTH);
         }
         for (slot, &col) in at.iter().enumerate() {
             if let Some(c) = usize::try_from(col)

@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::enable;
-use crate::bookmarks::{Fields, SORT_KEYS, one_line, sort_name};
+use crate::bookmarks::{Fields, SORT_KEYS, display_sort_name, one_line, sort_name};
 use crate::dialog::{
     Class, GROW_X, GROW_Y, Look, MOVE_X, MOVE_Y, Template, Units, anchor, center_on_owner, common,
     fill_later, make_control, placed, theme_control, theme_new,
@@ -120,32 +120,55 @@ fn tri_value(index: usize) -> Option<bool> {
     }
 }
 
-/// A combo's choices after "(No change)": goz-gui's `known`, and the
-/// column's text `now` when it is none of them (kept as it is). The index
-/// of `now` among the combo's items (0 for "(No change)").
-fn choices(known: &[&str], now: &str) -> (Vec<String>, usize) {
-    let mut items: Vec<String> = known.iter().map(|&s| s.to_owned()).collect();
-    let at = if now.is_empty() {
-        0
-    } else if let Some(i) = known
-        .iter()
-        .position(|k| k.eq_ignore_ascii_case(now.trim()))
-    {
-        i + 1
-    } else {
-        items.push(now.to_owned());
-        items.len()
-    };
-    (items, at)
+/// Each choice has its file value and its display label. An unrecognized
+/// value imported with the bookmark appears as it was saved.
+struct Choices {
+    items: Vec<(String, String)>,
+    selected: usize,
 }
 
-/// The column's text for the combo's item `index`: the column as it was
-/// when the item stands for it unchanged.
-fn chosen(items: &[String], index: usize, was: &str) -> String {
-    match index.checked_sub(1).and_then(|i| items.get(i)) {
-        None => String::new(),
-        Some(text) if text.eq_ignore_ascii_case(was.trim()) => was.to_owned(),
-        Some(text) => text.clone(),
+impl Choices {
+    fn new<'a>(known: impl IntoIterator<Item = (&'a str, &'a str)>, was: &str) -> Self {
+        let mut items = vec![(String::new(), crate::text::tr(NO_CHANGE).to_owned())];
+        items.extend(
+            known
+                .into_iter()
+                .map(|(value, label)| (value.to_owned(), label.to_owned())),
+        );
+        let selected = if was.is_empty() {
+            0
+        } else if let Some(index) = items[1..]
+            .iter()
+            .position(|(value, _)| value.eq_ignore_ascii_case(was.trim()))
+        {
+            // Preserve the file's original case and whitespace when this choice is kept.
+            items[index + 1].0 = was.to_owned();
+            index + 1
+        } else {
+            items.push((was.to_owned(), was.to_owned()));
+            items.len() - 1
+        };
+        Self { items, selected }
+    }
+
+    fn value(&self, index: usize) -> String {
+        self.items
+            .get(index)
+            .map(|(value, _)| value.clone())
+            .unwrap_or_default()
+    }
+
+    fn label(&self) -> String {
+        self.items[self.selected].1.clone()
+    }
+
+    fn fill(&self, dlg: HWND, id: u16) {
+        fill_combo(
+            dlg,
+            id,
+            self.items.iter().map(|(_, label)| label.clone()),
+            self.selected,
+        );
     }
 }
 
@@ -159,8 +182,8 @@ fn crlf(text: &str) -> String {
 /// The editor's state, which its procedure is given while it is open.
 struct Edit {
     was: Fields,
-    filters: Vec<String>,
-    sorts: Vec<String>,
+    filters: Choices,
+    sorts: Choices,
     look: Cell<Look>,
     result: RefCell<Option<Fields>>,
     /// The editor's size as it opened, the smallest it can be made.
@@ -178,19 +201,7 @@ const STAND_IN_INSET: i32 = 1;
 /// Shows the editor titled `title` over `owner` with `fields`; the fields
 /// as the user left them on OK.
 pub fn edit(owner: HWND, title: &str, fields: &Fields, look: Look) -> Option<Fields> {
-    let filter_titles: Vec<&str> = Filter::all().iter().map(|f| f.title()).collect();
-    let sort_names: Vec<&str> = SORT_KEYS.iter().map(|&k| sort_name(k)).collect();
-    let (filters, _) = choices(&filter_titles, &fields.filter);
-    let (sorts, _) = choices(&sort_names, &fields.sort);
-    let state = Edit {
-        was: fields.clone(),
-        filters,
-        sorts,
-        look: Cell::new(look),
-        result: RefCell::new(None),
-        min: Cell::new((0, 0)),
-        last_row: Cell::new(false),
-    };
+    let state = Edit::new(fields.clone(), look);
     let label = SS_LEFT;
     let (lx, lw, fx) = (7, 62, 72);
     let mut t = Template::new(title, WS_THICKFRAME, SIZE.0, SIZE.1);
@@ -301,6 +312,28 @@ fn selection(dlg: HWND, id: u16) -> usize {
 }
 
 impl Edit {
+    fn new(fields: Fields, look: Look) -> Self {
+        let filters = Choices::new(
+            Filter::all()
+                .into_iter()
+                .map(|f| (f.title(), f.display_title())),
+            &fields.filter,
+        );
+        let sorts = Choices::new(
+            SORT_KEYS.map(|key| (sort_name(key), display_sort_name(key))),
+            &fields.sort,
+        );
+        Self {
+            was: fields,
+            filters,
+            sorts,
+            look: Cell::new(look),
+            result: RefCell::new(None),
+            min: Cell::new((0, 0)),
+            last_row: Cell::new(false),
+        }
+    }
+
     fn init(&self, dlg: HWND) {
         let f = &self.was;
         win::set_text(dlg::item(dlg, ID_NAME), &one_line(&f.name));
@@ -312,11 +345,11 @@ impl Edit {
         fill_combo(
             dlg,
             ID_SEARCH_MODE,
-            SEARCH_MODES.iter().map(|&s| s.to_owned()),
+            SEARCH_MODES.map(|s| crate::text::tr(s).to_owned()),
             usize::from(custom),
         );
         enable(dlg, ID_SEARCH, custom);
-        let tri = || TRI.iter().map(|&s| s.to_owned());
+        let tri = || TRI.map(|s| crate::text::tr(s).to_owned());
         fill_combo(dlg, ID_CASE, tri(), tri_index(f.match_case));
         fill_combo(dlg, ID_PATH, tri(), tri_index(f.match_path));
         enable(dlg, OK, !f.name.is_empty());
@@ -340,24 +373,14 @@ impl Edit {
     /// the item it shows, and whether it is enabled (the direction only
     /// with a sort).
     fn last_row_look(&self) -> [(u16, Units, String, bool); 3] {
-        let f = &self.was;
-        let shown = |items: &[String], at: usize| {
-            at.checked_sub(1)
-                .and_then(|i| items.get(i))
-                .map_or_else(|| NO_CHANGE.to_owned(), String::clone)
-        };
-        let filter_titles: Vec<&str> = Filter::all().iter().map(|f| f.title()).collect();
-        let (_, filter_at) = choices(&filter_titles, &f.filter);
-        let sort_names: Vec<&str> = SORT_KEYS.iter().map(|&k| sort_name(k)).collect();
-        let (_, sort_at) = choices(&sort_names, &f.sort);
         [
-            (ID_FILTER, FILTER, shown(&self.filters, filter_at), true),
-            (ID_SORT, SORT, shown(&self.sorts, sort_at), true),
+            (ID_FILTER, FILTER, self.filters.label(), true),
+            (ID_SORT, SORT, self.sorts.label(), true),
             (
                 ID_DIR,
                 DIR,
-                DIRECTIONS[usize::from(f.descending)].to_owned(),
-                sort_at != 0,
+                crate::text::tr(DIRECTIONS[usize::from(self.was.descending)]).to_owned(),
+                self.sorts.selected != 0,
             ),
         ]
     }
@@ -460,30 +483,15 @@ impl Edit {
             dlg::item(dlg, ID_SORT_LABEL),
         );
         let dir = make_control(dlg, "ComboBox", ID_DIR, combo_style(false), DIR, sort);
-        let no_change = || std::iter::once(NO_CHANGE.to_owned());
-        let filter_titles: Vec<&str> = Filter::all().iter().map(|f| f.title()).collect();
-        let (_, at) = choices(&filter_titles, &f.filter);
-        fill_combo(
-            dlg,
-            ID_FILTER,
-            no_change().chain(self.filters.iter().cloned()),
-            at,
-        );
-        let sort_names: Vec<&str> = SORT_KEYS.iter().map(|&k| sort_name(k)).collect();
-        let (_, at) = choices(&sort_names, &f.sort);
-        fill_combo(
-            dlg,
-            ID_SORT,
-            no_change().chain(self.sorts.iter().cloned()),
-            at,
-        );
+        self.filters.fill(dlg, ID_FILTER);
+        self.sorts.fill(dlg, ID_SORT);
         fill_combo(
             dlg,
             ID_DIR,
-            DIRECTIONS.iter().map(|&s| s.to_owned()),
+            DIRECTIONS.map(|s| crate::text::tr(s).to_owned()),
             usize::from(f.descending),
         );
-        enable(dlg, ID_DIR, at != 0);
+        enable(dlg, ID_DIR, self.sorts.selected != 0);
         let dark = self.look.get().dark;
         for list in [filter, sort, dir] {
             theme_control(list, dark, true);
@@ -510,13 +518,13 @@ impl Edit {
             dlg::item_text(dlg, ID_SEARCH),
         );
         let sort_index = selection(dlg, ID_SORT);
-        let sort = chosen(&self.sorts, sort_index, &was.sort);
+        let sort = self.sorts.value(sort_index);
         Fields {
             name,
             search,
             match_case: tri_value(selection(dlg, ID_CASE)),
             match_path: tri_value(selection(dlg, ID_PATH)),
-            filter: chosen(&self.filters, selection(dlg, ID_FILTER), &was.filter),
+            filter: self.filters.value(selection(dlg, ID_FILTER)),
             // With no sort the direction is left as it was.
             descending: if sort_index == 0 {
                 was.descending
@@ -639,20 +647,13 @@ mod tests {
     use super::*;
 
     fn editor(fields: Fields) -> Edit {
-        let filter_titles: Vec<&str> = Filter::all().iter().map(|f| f.title()).collect();
-        let sort_names: Vec<&str> = SORT_KEYS.iter().map(|&k| sort_name(k)).collect();
-        Edit {
-            filters: choices(&filter_titles, &fields.filter).0,
-            sorts: choices(&sort_names, &fields.sort).0,
-            was: fields,
-            look: Cell::new(Look {
+        Edit::new(
+            fields,
+            Look {
                 dark: true,
                 follow_system: false,
-            }),
-            result: RefCell::new(None),
-            min: Cell::new((0, 0)),
-            last_row: Cell::new(false),
-        }
+            },
+        )
     }
 
     #[test]
@@ -697,17 +698,21 @@ mod tests {
 
     #[test]
     fn combos_keep_what_goz_gui_lacks() {
-        let known = ["Name", "Path", "Size", "Date Modified"];
-        assert_eq!(choices(&known, ""), (known.map(String::from).to_vec(), 0));
-        assert_eq!(choices(&known, " size ").1, 3);
-        let (items, at) = choices(&known, "Extension");
-        assert_eq!((items.len(), at), (5, 5));
-        assert_eq!(items[4], "Extension");
-        // Left as it was: the column's own text; another: its name.
-        assert_eq!(chosen(&items, 5, "Extension"), "Extension");
-        assert_eq!(chosen(&items, 3, " size "), " size ");
-        assert_eq!(chosen(&items, 3, "Name"), "Size");
-        assert_eq!(chosen(&items, 0, "Name"), "");
+        let known = [
+            ("Name", "名称"),
+            ("Path", "路径"),
+            ("Size", "大小"),
+            ("Date Modified", "修改时间"),
+        ];
+        assert_eq!(Choices::new(known, "").selected, 0);
+        let size = Choices::new(known, " size ");
+        assert_eq!((size.selected, size.label().as_str()), (3, "大小"));
+        assert_eq!(size.value(3), " size ");
+        let other = Choices::new(known, "Extension");
+        assert_eq!((other.selected, other.label().as_str()), (5, "Extension"));
+        assert_eq!(other.value(5), "Extension");
+        assert_eq!(other.value(3), "Size");
+        assert_eq!(other.value(0), "");
         for v in [None, Some(true), Some(false)] {
             assert_eq!(tri_value(tri_index(v)), v);
         }

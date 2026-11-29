@@ -306,7 +306,7 @@ impl Dlg {
             ..Default::default()
         };
         // Titled "Filename" (LVCF_TEXT).
-        lv::insert_column(list, 0, col, Some("Filename"));
+        lv::insert_column(list, 0, col, Some(crate::text::tr("Filename")));
         let dark = self.look.get().dark;
         dialog::theme_new(dlg, dark);
         // The list's subclass (it goes with the list), and files may be
@@ -378,12 +378,11 @@ impl Dlg {
         let n = self.names.borrow().len();
         let selected = lv::selected_count(Dlg::list(dlg));
         let text = if self.job.borrow().is_some() {
-            format!("Importing... {}", items_text(n))
+            crate::text::fmt("Importing... {}", &[&items_text(n)])
         } else if selected > 1 {
-            format!(
+            crate::text::fmt(
                 "{} ({} selected)",
-                items_text(n),
-                crate::format::grouped(selected as u64)
+                &[&items_text(n), &crate::format::grouped(selected as u64)],
             )
         } else {
             items_text(n)
@@ -546,7 +545,7 @@ impl Dlg {
             Err(e) => warn(
                 dlg,
                 "Import File List",
-                &format!("{} could not be imported: {e}", path.display()),
+                &crate::text::fmt("{} could not be imported: {}", &[&path.display(), &e]),
             ),
         }
     }
@@ -571,7 +570,10 @@ impl Dlg {
             warn(
                 dlg,
                 "Import File List",
-                &format!("The file list could not be imported:\n\n{file}\n\n{why}"),
+                &crate::text::fmt(
+                    "The file list could not be imported:\n\n{}\n\n{}",
+                    &[&file, &why],
+                ),
             );
         }
     }
@@ -627,20 +629,23 @@ impl Dlg {
             warn(
                 dlg,
                 "Export File List",
-                &format!(
-                    "The file list could not be exported to {}: {e}",
-                    path.display()
+                &crate::text::fmt(
+                    "The file list could not be exported to {}: {}",
+                    &[&path.display(), &e],
                 ),
             );
         } else {
             set_text(
                 item(dlg, ID_COUNT),
-                &format!(
+                &crate::text::fmt(
                     "Exported {} to {}",
-                    items_text(self.names.borrow().len()),
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
+                    &[
+                        &items_text(self.names.borrow().len()),
+                        &path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    ],
                 ),
             );
         }

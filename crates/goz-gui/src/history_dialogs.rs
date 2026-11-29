@@ -311,7 +311,7 @@ impl Dlg<'_> {
                 cx: width * dpi / 96,
                 ..Default::default()
             };
-            lv::insert_column(list, i as i32, col, Some(title));
+            lv::insert_column(list, i as i32, col, Some(crate::text::tr(title)));
         }
         // The list outlives the box (both go with the dialog), and the
         // subclass goes with the box.
@@ -578,11 +578,11 @@ impl Dlg<'_> {
             return;
         }
         let question = if n == 1 {
-            "Delete the 1 search in the search history?".to_owned()
+            crate::text::tr("Delete the 1 search in the search history?").to_owned()
         } else {
-            format!(
+            crate::text::fmt(
                 "Delete all {} searches in the search history?",
-                format::grouped(n as u64)
+                &[&format::grouped(n as u64)],
             )
         };
         let answer = msgbox::show(
@@ -613,7 +613,7 @@ impl Dlg<'_> {
             Err(why) => warn(
                 dlg,
                 self.title,
-                &format!("{} could not be imported: {why}.", path.display()),
+                &crate::text::fmt("{} could not be imported: {}.", &[&path.display(), &why]),
             ),
         }
     }
@@ -641,10 +641,10 @@ impl Dlg<'_> {
             warn(
                 dlg,
                 self.title,
-                &format!(
+                &crate::text::fmt(
                     "{} is goz-gui's own file. Export the search history to another file or \
                      folder.",
-                    path.display()
+                    &[&path.display()],
                 ),
             );
             return;
@@ -664,9 +664,9 @@ impl Dlg<'_> {
             warn(
                 dlg,
                 self.title,
-                &format!(
-                    "The search history could not be exported to {}: {e}",
-                    path.display()
+                &crate::text::fmt(
+                    "The search history could not be exported to {}: {}",
+                    &[&path.display(), &e],
                 ),
             );
         }

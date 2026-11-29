@@ -10,6 +10,7 @@
 //! list can take a while), from what the window hands it.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{E_FAIL, PROPERTYKEY};
@@ -53,6 +54,41 @@ static APP_ID: OnceLock<String> = OnceLock::new();
 /// Entries the user took off the jump list (by their arguments): never put
 /// back while goz-gui runs, as the shell asks.
 static REMOVED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Each `update`'s turn: its thread makes the list only if no newer one
+/// was asked for.
+static TURNS: Turns = Turns::new();
+
+/// Orders the threads that make the jump list. Each update takes a turn,
+/// and its thread makes the list only while its turn is the latest, one
+/// thread at a time. Threads that start together may run in any order,
+/// but an older list is never made after a newer one, so the list the
+/// shell keeps is the newest.
+struct Turns {
+    latest: AtomicU64,
+    making: Mutex<()>,
+}
+
+impl Turns {
+    const fn new() -> Self {
+        Turns {
+            latest: AtomicU64::new(0),
+            making: Mutex::new(()),
+        }
+    }
+
+    /// A new turn, which makes every earlier one stale.
+    fn take(&self) -> u64 {
+        self.latest.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Runs `make` if `turn` is still the latest, and no other thread is
+    /// making a list; `None` when a newer turn was taken.
+    fn run_if_latest<R>(&self, turn: u64, make: impl FnOnce() -> R) -> Option<R> {
+        let _making = self.making.lock().unwrap_or_else(|p| p.into_inner());
+        (self.latest.load(Ordering::SeqCst) == turn).then(make)
+    }
+}
 
 /// The AppUserModelID of the instance with `key` (`crate::instance::key`:
 /// its data folder and `-instance` name).
@@ -140,12 +176,34 @@ pub fn entries(
         let mut args = base.clone();
         args.push("-s".into());
         args.push(s.clone());
-        out.push(("Recent Searches", title(s), args_line(&args)));
+        out.push((
+            crate::text::tr("Recent Searches"),
+            title(s),
+            args_line(&args),
+        ));
     }
     for (name, a) in marks.iter().take(MAX_ITEMS) {
         let mut args = base.clone();
         args.extend(a.iter().cloned());
-        out.push(("Bookmarks", title(name), args_line(&args)));
+        out.push((crate::text::tr("Bookmarks"), title(name), args_line(&args)));
+    }
+    out
+}
+
+/// The entries' titles and arguments by category, with the categories in
+/// the order the entries first name them. The categories come from the
+/// entries themselves, so the list is made in the language they were
+/// made in, even if the language has changed since.
+fn categories<'a>(
+    items: &'a [(&'static str, String, String)],
+) -> Vec<(&'static str, Vec<(&'a str, &'a str)>)> {
+    let mut out: Vec<(&'static str, Vec<(&'a str, &'a str)>)> = Vec::new();
+    for (category, title, args) in items {
+        let entry = (title.as_str(), args.as_str());
+        match out.iter_mut().find(|(c, _)| c == category) {
+            Some((_, group)) => group.push(entry),
+            None => out.push((category, vec![entry])),
+        }
     }
     out
 }
@@ -201,18 +259,22 @@ pub fn update(searches: Vec<String>, marks: Vec<(String, Vec<String>)>, instance
         return;
     };
     let items = entries(&searches, &marks, instance.as_deref());
+    let turn = TURNS.take();
     let spawned = std::thread::Builder::new()
         .name("goz-gui jump list".into())
         .spawn(move || {
-            let result = commit(&id, &items);
+            let result = TURNS.run_if_latest(turn, || commit(&id, &items));
             if let Some(path) = log_path() {
                 let mut text = String::new();
                 for (category, title, args) in &items {
                     text.push_str(&format!("{category}\t{title}\t{args}\r\n"));
                 }
                 text.push_str(&match result {
-                    Ok(skipped) => format!("committed\t{skipped} removed by the user\r\n"),
-                    Err(e) => format!("failed\t{e}\r\n"),
+                    Some(Ok(skipped)) => {
+                        format!("committed\t{skipped} removed by the user\r\n")
+                    }
+                    Some(Err(e)) => format!("failed\t{e}\r\n"),
+                    None => "superseded\ta newer list was asked for\r\n".to_owned(),
                 });
                 use std::io::Write;
                 if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -248,10 +310,10 @@ fn commit(id: &str, items: &[(&'static str, String, String)]) -> windows::core::
         }
         let exe = exe_path();
         let mut skipped = 0;
-        for category in ["Recent Searches", "Bookmarks"] {
+        for (category, group) in categories(items) {
             let collection = ObjectCollection::new()?;
             let mut any = false;
-            for (_, title, args) in items.iter().filter(|(c, _, _)| *c == category) {
+            for (title, args) in group {
                 if gone.contains(args) {
                     skipped += 1;
                     continue;
@@ -337,6 +399,79 @@ mod tests {
         assert_eq!(named[0].2, "-instance work -s \"report pdf\"");
         let many: Vec<String> = (0..30).map(|i| i.to_string()).collect();
         assert_eq!(entries(&many, &[], None).len(), MAX_ITEMS);
+    }
+
+    #[test]
+    fn categories_keep_the_order_and_titles_the_entries_have() {
+        let item = |c: &'static str, t: &str| (c, t.to_owned(), format!("-s {t}"));
+        let items = vec![
+            item("最近搜索", "a"),
+            item("最近搜索", "b"),
+            item("书签", "Music"),
+        ];
+        assert_eq!(
+            categories(&items),
+            vec![
+                ("最近搜索", vec![("a", "-s a"), ("b", "-s b")]),
+                ("书签", vec![("Music", "-s Music")]),
+            ]
+        );
+        let stray = vec![item("Bookmarks", "x"), item("Recent Searches", "y")];
+        let grouped = categories(&stray);
+        assert_eq!(grouped[0].0, "Bookmarks");
+        assert_eq!(grouped[1].0, "Recent Searches");
+        let mixed = vec![item("A", "1"), item("B", "2"), item("A", "3")];
+        assert_eq!(
+            categories(&mixed),
+            vec![
+                ("A", vec![("1", "-s 1"), ("3", "-s 3")]),
+                ("B", vec![("2", "-s 2")]),
+            ]
+        );
+        assert!(categories(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_category_with_no_entries_is_left_out() {
+        let searches = vec!["report".to_owned()];
+        let e = entries(&searches, &[], None);
+        let grouped = categories(&e);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].0, e[0].0);
+        assert!(categories(&entries(&[], &[], None)).is_empty());
+    }
+
+    #[test]
+    fn a_stale_turn_makes_no_list() {
+        let turns = Turns::new();
+        let older = turns.take();
+        let newer = turns.take();
+        assert_eq!(turns.run_if_latest(newer, || "newer"), Some("newer"));
+        assert_eq!(turns.run_if_latest(older, || "older"), None);
+        let latest = turns.take();
+        assert_eq!(turns.run_if_latest(latest, || 1), Some(1));
+        assert_eq!(turns.run_if_latest(latest, || 2), Some(2));
+    }
+
+    #[test]
+    fn the_newest_list_is_made_last_whatever_order_the_threads_run_in() {
+        let turns = std::sync::Arc::new(Turns::new());
+        let made = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let turn = turns.take();
+                let (turns, made) = (turns.clone(), made.clone());
+                std::thread::spawn(move || {
+                    turns.run_if_latest(turn, || made.lock().unwrap().push(turn));
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let made = made.lock().unwrap();
+        assert_eq!(made.last(), Some(&16));
+        assert!(made.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

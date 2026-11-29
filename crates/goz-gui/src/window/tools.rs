@@ -56,6 +56,11 @@ pub(super) struct Tools {
 }
 
 impl Tools {
+    /// Whether the menu bar is hidden now (fullscreen, `fullscreen_menu=0`).
+    pub(super) fn menu_hidden(&self) -> bool {
+        self.full.borrow().as_ref().is_some_and(|f| f.menu_hidden)
+    }
+
     pub(super) fn new() -> Tools {
         Tools {
             find_bar: Rc::new(FindBar::new()),
@@ -88,7 +93,21 @@ impl App {
     pub(super) fn tools_start(&self) {
         let bar: Rc<dyn crate::strip::Strip> = self.tools.find_bar.clone();
         self.set_strip(StripSlot::FindBar, Some(bar));
-        let m = self.menus;
+        self.tools_menu();
+        if let Some(note) = crate::filters::take_note() {
+            self.show_note(note);
+        }
+        self.restore_find();
+        if self.prefs.borrow().base.search_tools.fullscreen {
+            // After the window has shown.
+            win::post_app(self.hwnd, WM_FULLSCREEN_AT_START, 0, 0);
+        }
+    }
+
+    /// The Edit, View and Search menu items the search tools add (the bar
+    /// itself is `menu::menu_bar`'s): made again when the language changes.
+    pub(super) fn tools_menu(&self) {
+        let m = self.menus.get();
         menu::add_items(
             m.edit,
             Some(menu::SELECT_ALL),
@@ -133,14 +152,6 @@ impl App {
             ],
         );
         self.filters_menu();
-        if let Some(note) = crate::filters::take_note() {
-            self.show_note(note);
-        }
-        self.restore_find();
-        if self.prefs.borrow().base.search_tools.fullscreen {
-            // After the window has shown.
-            win::post_app(self.hwnd, WM_FULLSCREEN_AT_START, 0, 0);
-        }
     }
 
     /// The window is ending: a find under way stops.
@@ -153,11 +164,11 @@ impl App {
     /// them.
     pub(super) fn tools_menu_popup(&self, popup: HMENU) {
         let count = lv::item_count(self.list);
-        if popup == self.menus.edit {
+        if popup == self.menus.get().edit {
             enable(popup, st::INVERT_SELECTION, count > 0);
             enable(popup, st::GO_TO, count > 0);
             enable(popup, st::FIND_NEXT, count > 0);
-        } else if popup == self.menus.search {
+        } else if popup == self.menus.get().search {
             self.refresh_filters();
             // The filters' radio dots (the window's own update ran before
             // the user's were in place on a refresh).
@@ -470,7 +481,7 @@ impl App {
         // The window goes back as it was read.
         win::set_style(self.hwnd, full.style);
         if full.menu_hidden {
-            win::menu::set_for_window(self.hwnd, self.menus.bar);
+            win::menu::set_for_window(self.hwnd, self.menus.get().bar);
         }
         win::set_placement(self.hwnd, &placement);
         let flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE;
@@ -736,7 +747,10 @@ impl App {
             advsearch::ask(
                 self.hwnd,
                 &advsearch::Start {
-                    filters: filters.iter().map(|f| f.title().to_owned()).collect(),
+                    filters: filters
+                        .iter()
+                        .map(|f| f.display_title().to_owned())
+                        .collect(),
                     filter: filters.iter().position(|&f| f == current).unwrap_or(0),
                     last_folder: last,
                     boolean_syntax: crate::client::boolean_syntax(),

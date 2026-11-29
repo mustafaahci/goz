@@ -951,7 +951,7 @@ pub fn key_name(code: u16) -> String {
 /// A code as Options > Keyboard lists it: "Ctrl+D (Global)".
 pub fn binding_name(code: u16) -> String {
     match scope(code) {
-        Some(sc) => format!("{} ({})", key_name(code), sc.name()),
+        Some(sc) => format!("{} ({})", key_name(code), crate::text::tr(sc.name())),
         None => format!("{} (?)", key_name(code)),
     }
 }

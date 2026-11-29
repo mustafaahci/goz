@@ -18,10 +18,10 @@ use windows_sys::Win32::UI::Controls::{
     LVM_GETITEMRECT, LVM_GETITEMSPACING, LVM_GETITEMSTATE, LVM_GETITEMTEXTW, LVM_GETITEMW,
     LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT, LVM_GETSELECTIONMARK, LVM_GETSTRINGWIDTHW,
     LVM_GETSUBITEMRECT, LVM_GETTOPINDEX, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_REDRAWITEMS, LVM_SCROLL, LVM_SETBKCOLOR, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETICONSPACING, LVM_SETIMAGELIST, LVM_SETITEMCOUNT,
-    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVM_SETSELECTIONMARK, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVM_SUBITEMHITTEST,
+    LVM_REDRAWITEMS, LVM_SCROLL, LVM_SETBKCOLOR, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETICONSPACING, LVM_SETIMAGELIST,
+    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVM_SETSELECTIONMARK, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST,
 };
 
 use super::WndProc;
@@ -678,6 +678,26 @@ pub fn insert_column(lv: HWND, at: i32, col: LVCOLUMNW, text: Option<&str>) -> i
                 at as isize as usize,
                 (&raw mut *c) as isize,
             ) as i32
+        }
+    })
+}
+
+/// Sets column `at`'s title to `text`.
+pub fn set_column_text(lv: HWND, at: i32, text: &str) -> bool {
+    let col = LVCOLUMNW {
+        mask: LVCF_TEXT,
+        ..Default::default()
+    };
+    with_column(col, Some(text), |c| {
+        // SAFETY: LVM_SETCOLUMNW's lParam is an LVCOLUMNW whose text is set
+        // by `with_column` (mutable, as the list may write it).
+        unsafe {
+            send(
+                lv,
+                LVM_SETCOLUMNW,
+                at as isize as usize,
+                (&raw mut *c) as isize,
+            ) != 0
         }
     })
 }

@@ -51,25 +51,22 @@ struct Edit {
     custom: RefCell<[u32; 16]>,
 }
 
-/// One rule as the list shows it.
+/// One rule as the list shows it, in the interface's language. (Its
+/// kinds are words of a template each: "files" alone is a count's word.)
 pub fn line(r: &ColorFilter) -> String {
-    let kinds = match (r.files, r.folders) {
-        (true, true) => "files and folders",
-        (true, false) => "files",
-        (false, true) => "folders",
-        (false, false) => "nothing",
+    let template = match (r.files, r.folders) {
+        (true, true) => "{}  \u{2014}  files and folders  \u{2014}  {} / {}",
+        (true, false) => "{}  \u{2014}  files  \u{2014}  {} / {}",
+        (false, true) => "{}  \u{2014}  folders  \u{2014}  {} / {}",
+        (false, false) => "{}  \u{2014}  nothing  \u{2014}  {} / {}",
     };
-    let c = |c: Option<u32>| c.map_or_else(|| "(none)".to_owned(), format_color);
-    format!(
-        "{}  \u{2014}  {kinds}  \u{2014}  {} / {}",
-        if r.filter.is_empty() {
-            "(empty)"
-        } else {
-            &r.filter
-        },
-        c(r.color),
-        c(r.dark_color)
-    )
+    let c = |c: Option<u32>| c.map_or_else(|| crate::text::tr("(none)").to_owned(), format_color);
+    let filter = if r.filter.is_empty() {
+        crate::text::tr("(empty)")
+    } else {
+        &r.filter
+    };
+    crate::text::fmt(template, &[&filter, &c(r.color), &c(r.dark_color)])
 }
 
 /// Windows' colour picker, starting at `initial`; the test hook's colour

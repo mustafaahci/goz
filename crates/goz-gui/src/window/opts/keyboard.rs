@@ -95,8 +95,11 @@ impl Keyboard {
             .iter()
             .enumerate()
             .filter(|(_, c)| {
-                let label = c.label.to_lowercase();
-                words.iter().all(|w| label.contains(w.as_str()))
+                let label = crate::text::tr(c.label).to_lowercase();
+                let english = c.label.to_lowercase();
+                words
+                    .iter()
+                    .all(|w| label.contains(w) || english.contains(w))
             })
             .map(|(i, _)| i)
             .collect();
@@ -108,7 +111,7 @@ impl Keyboard {
             let list = item(page, COMMAND_LIST);
             listbox::reset(list);
             for &i in &shown {
-                listbox::add(list, COMMANDS[i].label);
+                listbox::add(list, crate::text::tr(COMMANDS[i].label));
             }
             let at = keep.unwrap_or(0);
             if !shown.is_empty() {
@@ -124,8 +127,11 @@ impl Keyboard {
     fn show_command(&self, page: HWND) {
         let current = self.current.get();
         let title = match current {
-            Some(i) => format!("Shortcuts for {} command", COMMANDS[i].label),
-            None => "Shortcuts".to_owned(),
+            Some(i) => crate::text::fmt(
+                "Shortcuts for {} command",
+                &[&crate::text::tr(COMMANDS[i].label)],
+            ),
+            None => crate::text::tr("Shortcuts").to_owned(),
         };
         let names: Vec<String> = current
             .map(|i| {
@@ -172,12 +178,16 @@ impl Keyboard {
         let note = match code {
             None => String::new(),
             Some(c) => match self.keys.borrow().conflict(c, current) {
-                Some((other, old)) => format!(
+                Some((other, old)) => crate::text::fmt(
                     "Shortcut currently used by: {} ({})",
-                    COMMANDS[other].label,
-                    keymap::scope(old).map_or("?", Scope::name)
+                    &[
+                        &crate::text::tr(COMMANDS[other].label),
+                        &crate::text::tr(keymap::scope(old).map_or("?", Scope::name)),
+                    ],
                 ),
-                None if already => "Shortcut already assigned to this command".to_owned(),
+                None if already => {
+                    crate::text::tr("Shortcut already assigned to this command").to_owned()
+                }
                 None => String::new(),
             },
         };

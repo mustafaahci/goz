@@ -237,31 +237,35 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
             }
             continue;
         };
-        let mut value = |what: &str| -> Result<String, String> {
+        // `needs` is what is said when the value is missing: its `{}` is
+        // the switch.
+        let mut value = |needs: &str| -> Result<String, String> {
             let v = args
                 .get(i)
                 .cloned()
-                .ok_or_else(|| format!("{arg} needs {what}"))?;
+                .ok_or_else(|| crate::text::fmt(needs, &[&arg]))?;
             i += 1;
             Ok(v)
         };
         match name.as_str() {
-            "s" | "search" => l.search = Some(value("a search")?),
-            "p" | "path" => l.path = Some(value("a folder")?),
+            "s" | "search" => l.search = Some(value("{} needs a search")?),
+            "p" | "path" => l.path = Some(value("{} needs a folder")?),
             "filter" => {
-                let v = value("a filter name")?;
+                let v = value("{} needs a filter name")?;
                 l.filter = Some(
                     Filter::from_title(&v)
                         .or_else(|| {
                             v.eq_ignore_ascii_case("everything")
                                 .then_some(Filter::Everything)
                         })
-                        .ok_or_else(|| format!("unknown filter: {v}"))?,
+                        .ok_or_else(|| crate::text::fmt("unknown filter: {}", &[&v]))?,
                 );
             }
             "sort" => {
-                let v = value("a sort name")?;
-                l.sort = Some(sort_by_name(&v).ok_or_else(|| format!("unknown sort: {v}"))?);
+                let v = value("{} needs a sort name")?;
+                l.sort = Some(
+                    sort_by_name(&v).ok_or_else(|| crate::text::fmt("unknown sort: {}", &[&v]))?,
+                );
             }
             "sort-ascending" => l.dir = Some(SortDir::Asc),
             "sort-descending" => l.dir = Some(SortDir::Desc),
@@ -272,22 +276,27 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
             "startup" => l.startup = true,
             "toggle-window" => l.toggle_window = true,
             "exit" | "quit" => l.exit = true,
-            "instance" => l.instance = Some(value("an instance name")?),
+            "instance" => l.instance = Some(value("{} needs an instance name")?),
             "preview" => l.preview = Some(true),
             "no-preview" => l.preview = Some(false),
             "new-window" => l.new_window = Some(true),
             "no-new-window" => l.new_window = Some(false),
             "x" | "y" | "width" | "height" => {
-                let v = value("a number of pixels")?;
+                let v = value("{} needs a number of pixels")?;
                 let n = v
                     .trim()
                     .parse::<i32>()
                     .ok()
                     .filter(|n| n.abs() <= 100_000)
-                    .ok_or_else(|| format!("{arg} needs a number of pixels, not {v}"))?;
+                    .ok_or_else(|| {
+                        crate::text::fmt("{} needs a number of pixels, not {}", &[&arg, &v])
+                    })?;
                 let size = matches!(name.as_str(), "width" | "height");
                 if size && n <= 0 {
-                    return Err(format!("{arg} needs a size above 0, not {v}"));
+                    return Err(crate::text::fmt(
+                        "{} needs a size above 0, not {}",
+                        &[&arg, &v],
+                    ));
                 }
                 match name.as_str() {
                     "x" => l.x = Some(n),
@@ -299,10 +308,10 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
             // A link Windows hands over as `-url "%1"`: all that follows
             // the switch is the link, so a link holding quotes and spaces
             // never becomes switches of its own.
-            "filelist" => l.filelist = Some(value("a file list")?),
+            "filelist" => l.filelist = Some(value("{} needs a file list")?),
             "create-file-list" => {
-                let file = value("a file name and a folder")?;
-                let folders = value("a folder")?;
+                let file = value("{} needs a file name and a folder")?;
+                let folders = value("{} needs a folder")?;
                 l.create_file_list = Some((file, folders));
             }
             "create-file-list-no-subfolders" => l.create_options.subfolders = false,
@@ -313,7 +322,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
             | "create-file-list-exclude-files"
             | "create-file-list-include-only-folders"
             | "create-file-list-exclude-folders" => {
-                let filter = value("a filter")?;
+                let filter = value("{} needs a filter")?;
                 let o = &mut l.create_options;
                 let slot = match name.as_str() {
                     "create-file-list-include-only-files" => &mut o.include_only_files,
@@ -324,7 +333,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
                 crate::filelist::create::add_filter(slot, &filter);
             }
             // W6: the File List Editor, with a list to edit or empty.
-            "edit" => l.edit = Some(value("a file list")?),
+            "edit" => l.edit = Some(value("{} needs a file list")?),
             "filelist-editor" => l.filelist_editor = true,
             "install-efu-association" | "install-current-user-efu-association" => {
                 l.efu_association = Some(true);
@@ -333,16 +342,15 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
                 l.efu_association = Some(false);
             }
             "wait-pid" => {
-                let v = value("a process id")?;
-                l.wait_pid = Some(
-                    v.trim()
-                        .parse()
-                        .map_err(|_| format!("{arg} needs a process id, not {v}"))?,
-                );
+                let v = value("{} needs a process id")?;
+                l.wait_pid =
+                    Some(v.trim().parse().map_err(|_| {
+                        crate::text::fmt("{} needs a process id, not {}", &[&arg, &v])
+                    })?);
             }
             "url" | "uri" => {
                 if i >= args.len() {
-                    return Err(format!("{arg} needs a goz: link"));
+                    return Err(crate::text::fmt("{} needs a goz: link", &[&arg]));
                 }
                 let link = args[i..].join(" ");
                 i = args.len();
@@ -354,13 +362,22 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
                 l.sort = u.sort.or(l.sort);
                 l.dir = u.dir.or(l.dir);
             }
-            _ => return Err(format!("unknown switch: {arg}")),
+            _ => return Err(crate::text::fmt("unknown switch: {}", &[&arg])),
         }
     }
     if l.search.is_none() && !text.is_empty() {
         l.search = Some(text.join(" "));
     }
     Ok(l)
+}
+
+/// What a start says when its command line is wrong: `why` ([`parse`]'s
+/// error), and where the switches are described.
+pub fn start_error(why: &str) -> String {
+    crate::text::fmt(
+        "{}\n\nSee Help > Search Syntax and the README for goz-gui's switches.",
+        &[&why],
+    )
 }
 
 /// A sort by Everything's name for it (`Name`, `Path`, `Size`,
@@ -550,6 +567,27 @@ mod tests {
         assert_eq!(p(&["-bogus"]).unwrap_err(), "unknown switch: -bogus");
         assert!(p(&["-sort", "bogus"]).is_err());
         assert!(p(&["-filter", "bogus"]).is_err());
+        assert_eq!(
+            p(&["-x", "a"]).unwrap_err(),
+            "-x needs a number of pixels, not a"
+        );
+        assert_eq!(
+            p(&["-width", "0"]).unwrap_err(),
+            "-width needs a size above 0, not 0"
+        );
+        assert_eq!(
+            p(&["-wait-pid", "me"]).unwrap_err(),
+            "-wait-pid needs a process id, not me"
+        );
+        assert_eq!(p(&["-url"]).unwrap_err(), "-url needs a goz: link");
+    }
+
+    #[test]
+    fn a_start_says_where_the_switches_are_described() {
+        assert_eq!(
+            start_error("unknown switch: -bogus"),
+            "unknown switch: -bogus\n\nSee Help > Search Syntax and the README for goz-gui's switches."
+        );
     }
 
     #[test]

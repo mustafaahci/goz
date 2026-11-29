@@ -35,8 +35,8 @@ pub fn pick(owner: HWND, title: &str, ok: &str, start: Option<&[u16]>) -> Option
     if !dialog.set_options(options | folders.0) {
         return None;
     }
-    dialog.set_title(title);
-    dialog.set_ok_label(ok);
+    dialog.set_title(crate::text::tr(title));
+    dialog.set_ok_label(crate::text::tr(ok));
     if let Some(start) = start.filter(|s| super::attributes(s).is_some()) {
         dialog.set_folder(start);
     }

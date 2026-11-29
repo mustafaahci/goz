@@ -116,7 +116,10 @@ impl Page for Search {
         if checked(page, AS_YOU_TYPE) && delay(&text(page, DELAY)).is_none() {
             return Err(Invalid {
                 control: DELAY,
-                message: format!("Enter a search delay from 0 to {SEARCH_DELAY_MAX} milliseconds."),
+                message: crate::text::fmt(
+                    "Enter a search delay from 0 to {} milliseconds.",
+                    &[&SEARCH_DELAY_MAX],
+                ),
             });
         }
         Ok(())

@@ -151,9 +151,14 @@ fn show(owner: HWND, ask: &Ask<'_>) -> Option<(PathBuf, bool, usize)> {
         FOS_FILEMUSTEXIST
     };
     dialog.set_options(options);
-    dialog.set_title(ask.title);
+    dialog.set_title(crate::text::tr(ask.title));
     if !ask.kinds.is_empty() {
-        dialog.set_file_types(ask.kinds);
+        let kinds: Vec<_> = ask
+            .kinds
+            .iter()
+            .map(|&(label, pattern)| (crate::text::tr(label), pattern))
+            .collect();
+        dialog.set_file_types(&kinds);
         dialog.set_file_type_index(ask.kind);
     }
     dialog.set_default_extension(ask.extension);
@@ -162,7 +167,7 @@ fn show(owner: HWND, ask: &Ask<'_>) -> Option<(PathBuf, bool, usize)> {
     }
     let customize = match &ask.check {
         Some(check) => dialog.customize().inspect(|c| {
-            c.add_check_button(CHECK_ID, check.label, check.checked);
+            c.add_check_button(CHECK_ID, crate::text::tr(check.label), check.checked);
             let state = if check.enabled {
                 CDCS_ENABLED_VISIBLE
             } else {

@@ -139,10 +139,13 @@ fn greeted(shared: &Shared, identify: bool) -> Result<(Pipe, Vec<String>), Failu
     .map_err(Io::into_failure)?;
     match pipe.response(shared, None).map_err(Io::into_failure)? {
         Response::Hello { features, .. } => Ok((pipe, features)),
-        Response::Error { message, .. } => Err(Failure::Other(format!(
-            "gozd refused this client: {message}"
+        Response::Error { message, .. } => Err(Failure::Other(crate::text::fmt(
+            "gozd refused this client: {}",
+            &[&message],
         ))),
-        _ => Err(Failure::Other("unexpected reply from gozd".into())),
+        _ => Err(Failure::Other(
+            crate::text::tr("unexpected reply from gozd").into(),
+        )),
     }
 }
 
@@ -160,13 +163,13 @@ fn config_request(request: &Request) -> Result<IndexConfig, String> {
     let (mut pipe, features) =
         greeted(&stop.0, identifies(request)).map_err(|f| failure_text(&f))?;
     if !lists(&features, feature::CONFIG) {
-        return Err("this gozd does not list the \"config\" feature".into());
+        return Err(crate::text::tr("this gozd does not list the \"config\" feature").into());
     }
     pipe.send(request).map_err(|e| io_text(&e))?;
     match pipe.response(&stop.0, None).map_err(|e| io_text(&e))? {
         Response::Config(config) => Ok(config),
         Response::Error { message, .. } => Err(message),
-        _ => Err("unexpected reply from gozd".into()),
+        _ => Err(crate::text::tr("unexpected reply from gozd").into()),
     }
 }
 
@@ -184,15 +187,15 @@ pub fn set_config(change: ConfigChange) -> Result<IndexConfig, String> {
 
 fn failure_text(f: &Failure) -> String {
     match f {
-        Failure::NotRunning => "gozd is not running".into(),
-        Failure::Untrusted => "the pipe's owner is not the goz service".into(),
+        Failure::NotRunning => crate::text::tr("gozd is not running").into(),
+        Failure::Untrusted => crate::text::tr("the pipe's owner is not the goz service").into(),
         Failure::Refused(m) | Failure::Other(m) => m.clone(),
     }
 }
 
 fn io_text(e: &Io) -> String {
     match e {
-        Io::Cancelled => "cancelled".into(),
+        Io::Cancelled => crate::text::tr("cancelled").into(),
         Io::Lost(m) => m.clone(),
     }
 }
@@ -309,7 +312,11 @@ pub(super) fn follow(
             }
             Ok(Response::Changed { .. }) if on => tell(WATCH_CHANGED),
             Ok(Response::Error { message, .. }) => return Ended::Failed(message),
-            Ok(_) => return Ended::Failed("unexpected reply from gozd to Watch".into()),
+            Ok(_) => {
+                return Ended::Failed(
+                    crate::text::tr("unexpected reply from gozd to Watch").into(),
+                );
+            }
             Err(e) => return ended(stop, &e),
         }
     }

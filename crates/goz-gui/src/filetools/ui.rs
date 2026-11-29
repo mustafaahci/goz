@@ -40,7 +40,7 @@ pub fn columns(list: HWND, cols: &[(&str, i32)]) {
             ..Default::default()
         };
         // The title goes in as the column's text (LVCF_TEXT).
-        lv::insert_column(list, i as i32, col, Some(title));
+        lv::insert_column(list, i as i32, col, Some(crate::text::tr(title)));
     }
 }
 

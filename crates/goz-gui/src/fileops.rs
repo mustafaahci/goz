@@ -486,7 +486,7 @@ fn perform_with(owner: HWND, job: &Job, silent: bool, sink: &ProgressSink) -> Ou
         Err(e) => {
             let text = e.message();
             Outcome::Failed(if text.trim().is_empty() {
-                format!("Error 0x{:08X}", e.code().0 as u32)
+                crate::text::fmt("Error 0x{}", &[&format!("{:08X}", e.code().0 as u32)])
             } else {
                 text.trim().to_owned()
             })

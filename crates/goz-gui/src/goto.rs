@@ -25,7 +25,7 @@ const CANCEL: u16 = IDCANCEL as u16;
 
 /// The number box's label: Everything's, with the range.
 pub fn label(count: u64) -> String {
-    format!("Result &number (1 - {}):", format::grouped(count))
+    crate::text::fmt("Result &number (1 - {}):", &[&format::grouped(count)])
 }
 
 struct Ask {
@@ -106,9 +106,9 @@ fn proc(s: &Ask, m: &Msg) -> isize {
                     let Some(n) = result_number(&win::text(number), s.count) else {
                         msgbox::show(
                             dlg,
-                            &format!(
+                            &crate::text::fmt(
                                 "Type a result number from 1 to {}.",
-                                format::grouped(s.count)
+                                &[&format::grouped(s.count)],
                             ),
                             "Go To Result",
                             MB_OK | MB_ICONWARNING,

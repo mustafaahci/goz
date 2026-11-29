@@ -77,7 +77,10 @@ fn flag(name: &str, value: Option<&str>) -> Result<bool, String> {
     match value.map(str::to_ascii_lowercase).as_deref() {
         None | Some("" | "1" | "true" | "yes" | "on") => Ok(true),
         Some("0" | "false" | "no" | "off") => Ok(false),
-        Some(v) => Err(format!("goz: URL option {name}={v} is neither 1 nor 0")),
+        Some(v) => Err(crate::text::fmt(
+            "goz: URL option {}={} is neither 1 nor 0",
+            &[&name, &v],
+        )),
     }
 }
 
@@ -128,15 +131,16 @@ pub fn parse(url: &str) -> Result<UrlSearch, String> {
                             (v.is_empty() || v.eq_ignore_ascii_case("everything"))
                                 .then_some(Filter::Everything)
                         })
-                        .ok_or_else(|| format!("goz: URL filter {v} is not one goz-gui has"))?,
+                        .ok_or_else(|| {
+                            crate::text::fmt("goz: URL filter {} is not one goz-gui has", &[&v])
+                        })?,
                 );
             }
             "sort" => {
                 let v = value.unwrap_or_default();
-                out.sort = Some(
-                    crate::cmdline::sort_by_name(v)
-                        .ok_or_else(|| format!("goz: URL sort {v} is not one goz can sort by"))?,
-                );
+                out.sort = Some(crate::cmdline::sort_by_name(v).ok_or_else(|| {
+                    crate::text::fmt("goz: URL sort {} is not one goz can sort by", &[&v])
+                })?);
             }
             "ascending" | "sort-ascending" | "sort_ascending" => {
                 out.dir = Some(if flag(&name, value)? {
@@ -152,7 +156,12 @@ pub fn parse(url: &str) -> Result<UrlSearch, String> {
                     SortDir::Asc
                 });
             }
-            _ => return Err(format!("goz: URL option {name} is not one goz-gui knows")),
+            _ => {
+                return Err(crate::text::fmt(
+                    "goz: URL option {} is not one goz-gui knows",
+                    &[&name],
+                ));
+            }
         }
     }
     Ok(out)

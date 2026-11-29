@@ -169,6 +169,9 @@ pub enum PaneEvent {
     /// The window came on screen (true), or was hidden or minimized
     /// (false): a pane holding anything costly lets it go meanwhile.
     WindowShown(bool),
+    /// The interface's language changed: what a pane made once says (its
+    /// rows, a box's cue) is set again.
+    Relanguage,
 }
 
 /// A pane as a feature registers it.
@@ -447,7 +450,7 @@ fn paint_title(app: &App, hwnd: HWND, p: &PaneWindow, hdc: HDC, rc: &RECT) {
         right: close.left - pad,
         ..*rc
     };
-    let text: Vec<u16> = p.title.encode_utf16().collect();
+    let text: Vec<u16> = crate::text::tr(p.title).encode_utf16().collect();
     {
         // Drawn into the paint buffer; the old font goes back as this
         // drops.

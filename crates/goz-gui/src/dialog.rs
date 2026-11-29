@@ -45,7 +45,13 @@ use crate::win::{
     self, Msg, Notify, button, combo, dlg, edit, gdi, header, listbox, lv, subclass, sys, tv,
 };
 
-pub use crate::win::dlg::{Class, Template};
+pub use crate::win::dlg::Class;
+
+/// A dialog template whose text is in the interface's language: the title,
+/// and each label, button and group box as it is put in, go through
+/// [`crate::text::tr`]. A text box's or a list's contents are the user's and
+/// stay as they are.
+pub struct Template(win::dlg::Template);
 
 impl Template {
     /// A modal dialog of `cx` × `cy` dialog units in the message font, with
@@ -53,7 +59,7 @@ impl Template {
     pub fn new(title: &str, style: u32, cx: i16, cy: i16) -> Template {
         let style =
             style | WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_MODALFRAME | DS_SETFONT) as u32;
-        dialog_template(title, style, 0, (cx, cy))
+        dialog_template(crate::text::tr(title), style, 0, (cx, cy))
     }
 
     /// A page of another dialog, `cx` × `cy` dialog units in the message
@@ -71,9 +77,37 @@ impl Template {
     /// made).
     pub fn show(&self, owner: HWND, handler: &dyn Fn(&Msg) -> isize) -> isize {
         crate::trace::mark("dialog run");
-        let ended = self.modal(owner, handler);
+        let ended = self.0.modal(owner, handler);
         crate::trace::mark("dialog ended");
         ended
+    }
+
+    /// A control at (`x`, `y`, `cx`, `cy`) in dialog units: `text` in the
+    /// interface's language for a label, a button or a group box; a text
+    /// box's or a list's contents as they are.
+    pub fn control(
+        &mut self,
+        class: Class,
+        text: &str,
+        id: u16,
+        style: u32,
+        ex_style: u32,
+        rect: (i16, i16, i16, i16),
+    ) -> &mut Template {
+        let text = match class {
+            Class::Static | Class::Button => crate::text::tr(text),
+            Class::Edit | Class::Named(_) => text,
+        };
+        self.0.control(class, text, id, style, ex_style, rect);
+        self
+    }
+}
+
+impl core::ops::Deref for Template {
+    type Target = win::dlg::Template;
+
+    fn deref(&self) -> &win::dlg::Template {
+        &self.0
     }
 }
 
@@ -83,7 +117,9 @@ impl Template {
 fn dialog_template(title: &str, style: u32, ex_style: u32, size: (i16, i16)) -> Template {
     let (points, face) = message_font();
     let points = crate::custom::scaled_points(points);
-    Template::with_styles(title, style, ex_style, size, points, &face)
+    Template(win::dlg::Template::with_styles(
+        title, style, ex_style, size, points, &face,
+    ))
 }
 
 /// The message font's face and size in points.
@@ -92,7 +128,10 @@ fn message_font() -> (u16, Vec<u16>) {
         return (9, "Segoe UI".encode_utf16().collect());
     };
     let lf = ncm.lfMessageFont;
-    let face = win::until_nul(&lf.lfFaceName).to_vec();
+    let face = crate::text::message_face().map_or_else(
+        || win::until_nul(&lf.lfFaceName).to_vec(),
+        |face| face.encode_utf16().collect(),
+    );
     // At 96 DPI a point is 4/3 pixels.
     let points = (lf.lfHeight.unsigned_abs() * 72).div_ceil(96).max(1);
     (points as u16, face)

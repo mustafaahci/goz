@@ -30,7 +30,13 @@ impl App {
     /// whether its list is open.
     pub fn filter_bar(&self) -> Option<(RECT, &'static str, bool)> {
         let rc = self.filter_rc.get();
-        (rc.right > rc.left).then(|| (rc, self.opts.get().filter.title(), self.filter_open.get()))
+        (rc.right > rc.left).then(|| {
+            (
+                rc,
+                self.opts.get().filter.display_title(),
+                self.filter_open.get(),
+            )
+        })
     }
 
     pub(super) fn invalidate_filter_bar(&self) {
@@ -116,7 +122,7 @@ impl App {
             self.layout();
             self.settings_changed();
         }
-        self.show_note(format!("Zoom: {z}%"));
+        self.show_note(crate::text::fmt("Zoom: {}%", &[&z]));
     }
 
     /// Has the list ask its rows' height again (WM_MEASUREITEM), which an

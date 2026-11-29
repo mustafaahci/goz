@@ -110,7 +110,9 @@ fn copy_whole(from: &Path, to: &Path) -> io::Result<()> {
 /// copied.
 pub fn export(data: &Path, to: &Path) -> io::Result<Vec<&'static str>> {
     if same_folder(data, to) {
-        return Err(io::Error::other("that is goz-gui's own data folder"));
+        return Err(io::Error::other(crate::text::tr(
+            "that is goz-gui's own data folder",
+        )));
     }
     let names = present_in(data);
     for name in &names {
@@ -123,13 +125,15 @@ pub fn export(data: &Path, to: &Path) -> io::Result<Vec<&'static str>> {
 /// each file replaced kept as its backup first; the names copied.
 pub fn import(from: &Path, data: &Path) -> io::Result<Vec<&'static str>> {
     if same_folder(data, from) {
-        return Err(io::Error::other("that is goz-gui's own data folder"));
+        return Err(io::Error::other(crate::text::tr(
+            "that is goz-gui's own data folder",
+        )));
     }
     let names = present_in(from);
     if names.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "it holds none of goz-gui's files",
+            crate::text::tr("it holds none of goz-gui's files"),
         ));
     }
     std::fs::create_dir_all(data)?;
@@ -224,7 +228,7 @@ pub fn ask(owner: HWND, look: Look) -> Option<Action> {
     )
     .control(
         Class::Static,
-        concat!("goz-gui ", env!("CARGO_PKG_VERSION"), " Settings"),
+        &crate::text::fmt("goz-gui {} Settings", &[&env!("CARGO_PKG_VERSION")]),
         STATIC,
         WS_GROUP,
         0,

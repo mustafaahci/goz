@@ -628,7 +628,9 @@ pub fn stream_range(
                 return Streamed::Failed(Failure::Refused(message));
             }
             Ok(_) => {
-                return Streamed::Failed(Failure::Other("unexpected reply from gozd".into()));
+                return Streamed::Failed(Failure::Other(
+                    crate::text::tr("unexpected reply from gozd").into(),
+                ));
             }
             Err(Io::Cancelled) => return Streamed::Stopped,
             Err(Io::Lost(_)) if stop.stopped() => return Streamed::Stopped,
@@ -737,7 +739,9 @@ fn look_up(
                 return Err(NotAsked::Failed(Failure::Refused(message)));
             }
             _ => {
-                return Err(NotAsked::Io(Io::Lost("unexpected reply from gozd".into())));
+                return Err(NotAsked::Io(Io::Lost(
+                    crate::text::tr("unexpected reply from gozd").into(),
+                )));
             }
         }
     }
@@ -805,7 +809,9 @@ fn all_paths(
                 return Err(NotAsked::Failed(Failure::Refused(message)));
             }
             _ => {
-                return Err(NotAsked::Io(Io::Lost("unexpected reply from gozd".into())));
+                return Err(NotAsked::Io(Io::Lost(
+                    crate::text::tr("unexpected reply from gozd").into(),
+                )));
             }
         }
     }
@@ -922,7 +928,11 @@ fn fetch_block(
                         }
                     }
                     Response::Error { message, .. } => break Ok(Some(Failure::Refused(message))),
-                    _ => break Err(Io::Lost("unexpected reply from gozd".into())),
+                    _ => {
+                        break Err(Io::Lost(
+                            crate::text::tr("unexpected reply from gozd").into(),
+                        ));
+                    }
                 }
             }
         });
@@ -954,7 +964,9 @@ fn fetch_block(
             }
         }
     }
-    failed(Failure::Other("gozd closed the connection".into()))
+    failed(Failure::Other(
+        crate::text::tr("gozd closed the connection").into(),
+    ))
 }
 
 /// A block of a search over an open file list (wave 4): its rows, from
@@ -1069,9 +1081,13 @@ fn status(conn: &mut Option<Pipe>, shared: &Shared) -> Result<DaemonStatus, Fail
             Ok(Response::Error { message, .. }) => return Err(Failure::Refused(message)),
             Ok(_) => {
                 *conn = None;
-                return Err(Failure::Other("unexpected reply from gozd".into()));
+                return Err(Failure::Other(
+                    crate::text::tr("unexpected reply from gozd").into(),
+                ));
             }
-            Err(Io::Cancelled) => return Err(Failure::Other("cancelled".into())),
+            Err(Io::Cancelled) => {
+                return Err(Failure::Other(crate::text::tr("cancelled").into()));
+            }
             Err(Io::Lost(m)) => {
                 *conn = None;
                 if !(reused && attempt == 0) {
@@ -1080,7 +1096,9 @@ fn status(conn: &mut Option<Pipe>, shared: &Shared) -> Result<DaemonStatus, Fail
             }
         }
     }
-    Err(Failure::Other("gozd closed the connection".into()))
+    Err(Failure::Other(
+        crate::text::tr("gozd closed the connection").into(),
+    ))
 }
 
 /// The kept connection, opened and greeted first if there is none.
@@ -1107,11 +1125,16 @@ fn connect<'a>(conn: &'a mut Option<Pipe>, shared: &Shared) -> Result<&'a mut Pi
                 }
             }
             Response::Error { message, .. } => {
-                return Err(Failure::Other(format!(
-                    "gozd refused this client: {message}"
+                return Err(Failure::Other(crate::text::fmt(
+                    "gozd refused this client: {}",
+                    &[&message],
                 )));
             }
-            _ => return Err(Failure::Other("unexpected reply from gozd".into())),
+            _ => {
+                return Err(Failure::Other(
+                    crate::text::tr("unexpected reply from gozd").into(),
+                ));
+            }
         }
         // Only the worker's connections ask (a stream's has nobody to tell).
         if shared.msg != 0 {
@@ -1158,7 +1181,7 @@ enum Io {
 impl Io {
     fn into_failure(self) -> Failure {
         match self {
-            Io::Cancelled => Failure::Other("cancelled".into()),
+            Io::Cancelled => Failure::Other(crate::text::tr("cancelled").into()),
             Io::Lost(m) => Failure::Other(m),
         }
     }
@@ -1226,7 +1249,10 @@ impl Pipe {
                     win::process::wait_named_pipe(PIPE_NAME, 250);
                 }
                 _ => {
-                    return Err(Failure::Other(format!("cannot open {PIPE_NAME}: {e}")));
+                    return Err(Failure::Other(crate::text::fmt(
+                        "cannot open {}: {}",
+                        &[&PIPE_NAME, &e],
+                    )));
                 }
             }
         };
@@ -1252,9 +1278,19 @@ impl Pipe {
         while sent < out.len() {
             // Each write is finished before the next is started.
             match self.io.write(&out[sent..]) {
-                Ok(0) => return Err(Io::Lost(last_error("cannot write to gozd"))),
+                Ok(0) => {
+                    return Err(Io::Lost(crate::text::fmt(
+                        "cannot write to gozd: {}",
+                        &[&io::Error::last_os_error()],
+                    )));
+                }
                 Ok(n) => sent += n,
-                Err(e) => return Err(Io::Lost(format!("cannot write to gozd: {e}"))),
+                Err(e) => {
+                    return Err(Io::Lost(crate::text::fmt(
+                        "cannot write to gozd: {}",
+                        &[&e],
+                    )));
+                }
             }
         }
         Ok(())
@@ -1284,8 +1320,13 @@ impl Pipe {
             .io
             .read(|io| wait(io, give_up_at, silence_ms, shared, epoch))?;
         match read {
-            Err(e) => Err(Io::Lost(format!("gozd closed the connection: {e}"))),
-            Ok(0) => Err(Io::Lost("gozd closed the connection".into())),
+            Err(e) => Err(Io::Lost(crate::text::fmt(
+                "gozd closed the connection: {}",
+                &[&e],
+            ))),
+            Ok(0) => Err(Io::Lost(
+                crate::text::tr("gozd closed the connection").into(),
+            )),
             Ok(n) => Ok(n),
         }
     }
@@ -1323,31 +1364,39 @@ fn wait(
                 }
                 give_up_at.set(Some(Instant::now() + STALE_GRACE));
             }
-            _ => return Err(Io::Lost("gozd did not reply in time".into())),
+            _ => {
+                return Err(Io::Lost(
+                    crate::text::tr("gozd did not reply in time").into(),
+                ));
+            }
         }
     }
 }
 
-fn last_error(what: &str) -> String {
-    format!("{what}: {}", io::Error::last_os_error())
-}
-
-// Used by the window to describe a missing daemon.
+// Used by the window to describe a missing daemon, in the interface's
+// language: the empty list, the status bar, the find bar and Index Status
+// show it as it is.
 pub fn not_running_text() -> String {
     use goz_winfs::ServiceState;
-    match goz_winfs::service_state(goz_core::proto::SERVICE_NAME) {
+    let text = match goz_winfs::service_state(goz_core::proto::SERVICE_NAME) {
         Ok(ServiceState::NotInstalled) => {
             "The goz service is not installed. Run gozd.exe install from an elevated terminal."
-                .into()
         }
-        Ok(ServiceState::Disabled) => "The goz service is disabled.".into(),
-        Ok(ServiceState::Stopped) => "The goz service is stopped. Tools > Start goz Service".into(),
-        Ok(ServiceState::Starting) => "The goz service is starting…".into(),
-        Ok(ServiceState::Stopping) => "The goz service is stopping.".into(),
-        Ok(ServiceState::Paused) => "The goz service is paused.".into(),
-        Ok(ServiceState::Running) => "Waiting for gozd…".into(),
-        Err(_) => "gozd is not running.".into(),
-    }
+        Ok(ServiceState::Disabled) => "The goz service is disabled.",
+        Ok(ServiceState::Stopped) => {
+            // The menu path as the menu bar shows it, in its language.
+            return crate::text::fmt(
+                "The goz service is stopped. {}",
+                &[&crate::text::menu_path(&["&Tools", "&Start goz Service"])],
+            );
+        }
+        Ok(ServiceState::Starting) => "The goz service is starting…",
+        Ok(ServiceState::Stopping) => "The goz service is stopping.",
+        Ok(ServiceState::Paused) => "The goz service is paused.",
+        Ok(ServiceState::Running) => "Waiting for gozd…",
+        Err(_) => "gozd is not running.",
+    };
+    crate::text::tr(text).to_owned()
 }
 
 #[cfg(test)]

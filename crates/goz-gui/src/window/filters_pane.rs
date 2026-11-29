@@ -59,7 +59,7 @@ fn entries() -> Vec<(String, u16)> {
         .into_iter()
         // Past the most the menus list, a filter has no command.
         .filter(|f| f.menu_id() != 0)
-        .map(|f| (f.title().to_owned(), f.menu_id()))
+        .map(|f| (f.display_title().to_owned(), f.menu_id()))
         .collect()
 }
 
@@ -498,8 +498,10 @@ impl PaneContent for FiltersPane {
     }
 
     fn event(&self, app: &App, event: PaneEvent) {
-        if event == PaneEvent::SearchChanged {
-            self.follow(app);
+        match event {
+            PaneEvent::SearchChanged => self.follow(app),
+            PaneEvent::Relanguage => self.fill(app),
+            _ => {}
         }
     }
 

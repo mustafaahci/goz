@@ -206,26 +206,31 @@ pub enum Selection {
     Many(u64),
 }
 
+/// `n` counted in the interface's language: `one`'s template for 1, else
+/// `many`'s (`"{} items"`, whose Chinese puts the number in its place).
 fn count(n: u64, one: &str, many: &str) -> String {
-    format!("{} {}", format::grouped(n), if n == 1 { one } else { many })
+    crate::text::fmt(if n == 1 { one } else { many }, &[&format::grouped(n)])
 }
 
 /// The left side's parts: `683 items | Size: 87.2 KB | Date Modified: … |
 /// Path: …`, or `683 items | 12 items selected`.
 pub fn left_parts(total: u64, selection: Selection) -> Vec<String> {
-    let mut parts = vec![count(total, "item", "items")];
+    let mut parts = vec![count(total, "{} item", "{} items")];
     match selection {
         Selection::None => {}
         Selection::One { size, date, parent } => {
             if let Some(size) = size {
-                parts.push(format!("Size: {}", format::size_auto(size)));
+                parts.push(crate::text::fmt(
+                    "Size: {}",
+                    &[&format::size_auto_shown(size)],
+                ));
             }
             if let Some(date) = date {
-                parts.push(format!("Date Modified: {date}"));
+                parts.push(crate::text::fmt("Date Modified: {}", &[&date]));
             }
-            parts.push(format!("Path: {parent}"));
+            parts.push(crate::text::fmt("Path: {}", &[&parent]));
         }
-        Selection::Many(n) => parts.push(count(n, "item selected", "items selected")),
+        Selection::Many(n) => parts.push(count(n, "{} item selected", "{} items selected")),
     }
     parts
 }
@@ -294,11 +299,11 @@ pub fn paint(app: &App, hdc: HDC) {
         let state = if let Some(text) = content {
             Some(text)
         } else if m.incomplete && m.search.filelist.is_some() {
-            Some("Loading file list…".to_owned())
+            Some(crate::text::tr("Loading file list…").to_owned())
         } else if m.incomplete {
-            Some("Indexing…".to_owned())
+            Some(crate::text::tr("Indexing…").to_owned())
         } else if m.metadata_pending {
-            Some("Reading sizes and dates…".to_owned())
+            Some(crate::text::tr("Reading sizes and dates…").to_owned())
         } else {
             None
         };
@@ -367,7 +372,7 @@ pub fn paint(app: &App, hdc: HDC) {
                 None => left_parts(m.total, selection),
             };
             if let Some(why) = &m.partial_failure {
-                left.push(format!("Some rows were not loaded: {why}"));
+                left.push(crate::text::fmt("Some rows were not loaded: {}", &[&why]));
             }
             let sizes = held
                 .iter()
@@ -381,7 +386,7 @@ pub fn paint(app: &App, hdc: HDC) {
             };
             if let Some(size) = size {
                 right.push(Part {
-                    text: format::size_auto(size),
+                    text: format::size_auto_shown(size),
                     colour: ink.fg,
                     indicator: None,
                 });

@@ -106,7 +106,12 @@ impl App {
                 cx: self.column_px(id),
                 ..Default::default()
             };
-            lv::insert_column(self.list, cols.len as i32, col, Some(columns::title(id)));
+            lv::insert_column(
+                self.list,
+                cols.len as i32,
+                col,
+                Some(columns::display_title(id)),
+            );
             cols.push(id);
             self.list_cols.set(cols);
         }
@@ -125,6 +130,14 @@ impl App {
         win::invalidate(self.list, None, false);
         // W9: a column gozd gives, shown since the search.
         self.w9_columns_changed();
+    }
+
+    /// Sets the header's titles in the interface's language (a language
+    /// change): the columns keep their places and widths.
+    pub(super) fn retitle_columns(&self) {
+        for (at, &id) in self.list_cols.get().ids().iter().enumerate() {
+            lv::set_column_text(self.list, at as i32, columns::display_title(id));
+        }
     }
 
     /// The header's drag or resize changed the columns: notes it once the
@@ -217,7 +230,7 @@ impl App {
     /// drawn: Name with its icon, matches in bold.
     fn fit_px(&self, index: usize) -> Option<i32> {
         let id = self.column_id(index)?;
-        let title: Vec<u16> = columns::title(id).encode_utf16().collect();
+        let title: Vec<u16> = columns::display_title(id).encode_utf16().collect();
         // The title in the header's font.
         let font = self.part_font(crate::colors::Item::Header, false);
         // A DC of this thread's list, measured in and given back; the old

@@ -104,6 +104,16 @@ impl Filter {
         self.name().unwrap_or("Everything")
     }
 
+    /// The filter's name as the interface shows it: a built-in one in the
+    /// interface's language, a user's own as it was typed. A file keeps
+    /// `title`.
+    pub fn display_title(self) -> &'static str {
+        match self {
+            Filter::Custom(_) => self.title(),
+            _ => crate::text::tr(self.title()),
+        }
+    }
+
     /// The filter named `title`, in any case: a built-in one, else one of
     /// the user's that the menus offer.
     pub fn from_title(title: &str) -> Option<Filter> {

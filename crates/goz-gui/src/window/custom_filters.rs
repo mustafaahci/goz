@@ -21,7 +21,7 @@ impl App {
             // Past the most the menu lists, a filter has no id.
             .filter(|&(id, _)| id != 0)
             .collect();
-        menu::set_custom_filters(self.menus.search, &items);
+        menu::set_custom_filters(self.menus.get().search, &items);
     }
 
     /// Reads `Filters.csv` again if another program changed it.
@@ -113,7 +113,7 @@ impl App {
             Box::new(move || {
                 let result = file::Lock::for_write(&path, file::WRITE_WAIT).and_then(|_lock| {
                     file::write(&path, text.as_bytes(), previous.as_deref())
-                        .map_err(|e| format!("The filters could not be saved: {e}"))
+                        .map_err(|e| crate::text::fmt("The filters could not be saved: {}", &[&e]))
                 });
                 if result.is_ok() {
                     filters::written(text);

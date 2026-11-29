@@ -381,7 +381,7 @@ pub struct App {
     note: RefCell<Option<String>>,
     /// The title bar and taskbar icons made for the window's DPI.
     window_icons: RefCell<[Option<Icon>; 2]>,
-    menus: menu::Bar,
+    menus: Cell<menu::Bar>,
     on_top: Cell<OnTop>,
     opts: Cell<Options>,
     worker: Worker,
@@ -622,16 +622,14 @@ fn new_window_on_start(l: &crate::cmdline::Launch) -> bool {
 
 pub fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The language first: what the command line gets wrong is said in it.
+    prefs::set_start_language();
     let launch = match crate::cmdline::parse(&args) {
         Ok(l) => l,
         Err(why) => {
             crate::msgbox::show(
                 core::ptr::null_mut(),
-                &format!(
-                    "{why}
-
-See Help > Search Syntax and the README for goz-gui's switches."
-                ),
+                &crate::cmdline::start_error(&why),
                 "goz-gui",
                 MB_OK | MB_ICONWARNING,
             );
@@ -836,9 +834,9 @@ See Help > Search Syntax and the README for goz-gui's switches."
         app.show_note(notes.join("; "));
     }
     if !taken.is_empty() {
-        app.show_note(format!(
+        app.show_note(crate::text::fmt(
             "Another program already uses the {} hotkey",
-            taken.join(" and ")
+            &[&taken.join(" and ")],
         ));
     }
 
@@ -1082,7 +1080,7 @@ impl App {
             runs,
             note: RefCell::new(None),
             window_icons: RefCell::new([None, None]),
-            menus,
+            menus: Cell::new(menus),
             on_top: Cell::new(on_top),
             opts: Cell::new(opts),
             worker: Worker::spawn(hwnd, WM_REPLY),
@@ -1178,7 +1176,7 @@ impl App {
         // settings to be written.
         let places = self.prefs.borrow().base.places.clone();
         places::start(places, Box::new(move || self.settings_changed()));
-        win::edit::set_cue_banner(self.edit, "Search", true);
+        win::edit::set_cue_banner(self.edit, crate::text::tr("Search"), true);
         dropdown::create(self);
         self.tooltip.set(searchbox::create_tooltip(self));
         celltip::create(self);
@@ -1377,6 +1375,55 @@ impl App {
             None,
             RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
         );
+    }
+
+    /// The interface's language changed (Options > General): the text made
+    /// once — the menu bar, the header's titles, the boxes' cues, the
+    /// strips' labels and the panes' — is made again in the new language,
+    /// and the window is laid out and drawn. Dialogs are made afresh each
+    /// time they open, and follow on their own.
+    pub(super) fn relanguage(&self) {
+        self.rebuild_menus();
+        self.retitle_columns();
+        win::edit::set_cue_banner(self.edit, crate::text::tr("Search"), true);
+        self.pane_event(PaneEvent::Relanguage);
+        let strips: Vec<Rc<dyn crate::strip::Strip>> =
+            self.strips.borrow().iter().flatten().cloned().collect();
+        for strip in strips {
+            strip.relanguage(self);
+        }
+        crate::syntax::relanguage();
+        crate::listedit::ui::relanguage();
+        self.jump_list_now();
+        // The face follows the language (Chinese in Microsoft YaHei UI).
+        self.refont();
+        win::redraw(
+            self.hwnd,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
+    }
+
+    /// Makes the menu bar again in the interface's language, with the items
+    /// the features put in it: the bar made as the window started says the
+    /// language it started in.
+    fn rebuild_menus(&self) {
+        let old = self.menus.get();
+        let new = menu::menu_bar(self.prefs.borrow().base.history.run_enabled);
+        self.menus.set(new);
+        self.tools_menu();
+        self.start_file_tools();
+        self.data_tools_start();
+        self.update_pane_menu();
+        // A fullscreen window with the menu bar taken away keeps it away;
+        // `leave_fullscreen` puts the new bar on when it goes back.
+        if !self.tools.menu_hidden() {
+            win::menu::set_for_window(self.hwnd, new.bar);
+        }
+        // The window has the new bar now; the old one goes with its
+        // submenus.
+        win::menu::destroy(old.bar);
+        win::menu::draw_bar(self.hwnd);
     }
 
     /// Lays the window's regions out (`crate::layout`): the tab strip, the
@@ -2752,9 +2799,11 @@ impl App {
                 if adopted || retry {
                     let text = match &failure {
                         Failure::NotRunning => crate::client::not_running_text(),
-                        Failure::Untrusted => "Something other than gozd holds goz's pipe; \
-                                               goz-gui will not read from it."
-                            .into(),
+                        Failure::Untrusted => crate::text::tr(
+                            "Something other than gozd holds goz's pipe; \
+                             goz-gui will not read from it.",
+                        )
+                        .into(),
                         Failure::Refused(m) | Failure::Other(m) => m.clone(),
                     };
                     m.failure = Some((failure, text));
@@ -2791,12 +2840,17 @@ impl App {
                         Ok(s) => {
                             let mut text = status_text(&s);
                             if let Some(t) = self.model.borrow().elapsed {
-                                text.push_str(&format!("\nLast search: {} ms", t.as_millis()));
+                                text.push_str(&crate::text::fmt(
+                                    "\nLast search: {} ms",
+                                    &[&t.as_millis()],
+                                ));
                             }
                             text
                         }
                         Err(Failure::NotRunning) => crate::client::not_running_text(),
-                        Err(Failure::Untrusted) => "gozd could not be verified.".into(),
+                        Err(Failure::Untrusted) => {
+                            crate::text::tr("gozd could not be verified.").into()
+                        }
                         Err(Failure::Refused(m) | Failure::Other(m)) => m,
                     };
                     self.message_box(&text, "Index Status");
@@ -2952,13 +3006,13 @@ impl App {
         let o = self.opts.get();
         let mut out = Vec::new();
         if o.match_case {
-            out.push((Indicator::Case, "CASE"));
+            out.push((Indicator::Case, crate::text::tr("CASE")));
         }
         if o.match_path {
-            out.push((Indicator::Path, "PATH"));
+            out.push((Indicator::Path, crate::text::tr("PATH")));
         }
-        if let Some(name) = o.filter.name() {
-            out.push((Indicator::Filter, name));
+        if o.filter.name().is_some() {
+            out.push((Indicator::Filter, o.filter.display_title()));
         }
         out
     }
@@ -3089,28 +3143,42 @@ fn status_text(s: &DaemonStatus) -> String {
         } else {
             v.mounts.join(", ")
         };
-        out.push_str(&format!(
-            "{mounts}    {}    {} entries{}\n",
-            v.phase,
-            format::grouped(v.entries),
-            if v.metadata_pending {
-                "    (reading sizes and dates)"
-            } else {
-                ""
-            }
-        ));
+        let entries = crate::text::fmt("{} entries", &[&format::grouped(v.entries)]);
+        let phase = phase_text(&v.phase);
+        out.push_str(&format!("{mounts}    {phase}    {entries}"));
+        if v.metadata_pending {
+            out.push_str(crate::text::tr("    (reading sizes and dates)"));
+        }
+        out.push('\n');
     }
     if s.volumes.is_empty() {
-        out.push_str("No volumes indexed yet.\n");
+        out.push_str(crate::text::tr("No volumes indexed yet.\n"));
     }
     if s.process_working_set > 0 {
-        out.push_str(&format!(
+        out.push_str(&crate::text::fmt(
             "\ngozd memory: {} in use, {} committed",
-            format::size_short(s.process_working_set),
-            format::size_short(s.process_private_bytes)
+            &[
+                &format::size_short(s.process_working_set),
+                &format::size_short(s.process_private_bytes),
+            ],
         ));
     }
     out
+}
+
+/// What Index Status says of a volume's phase: gozd's own words for it, in
+/// the interface's language.
+fn phase_text(phase: &goz_core::types::VolumePhase) -> String {
+    use goz_core::types::VolumePhase as Phase;
+    let text = match phase {
+        Phase::Bootstrapping => "bootstrapping",
+        Phase::Live => "live",
+        Phase::Rescanning => "rescanning",
+        Phase::Snapshot => "snapshot (no journal; cannot track changes)",
+        Phase::Offline => "offline",
+        Phase::Failed { reason } => return crate::text::fmt("failed ({})", &[reason]),
+    };
+    crate::text::tr(text).to_owned()
 }
 
 /// The results list's subclass ([`LIST_SUBCLASS`]).

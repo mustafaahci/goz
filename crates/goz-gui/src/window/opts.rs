@@ -115,10 +115,14 @@ impl App {
             b.docks = old.docks;
             b.places = old.places.clone();
             b.options_page = old.options_page.clone();
+            b.language = old.language;
             b.ui = old.ui;
             b.background = old.background;
             b.custom = old.custom.clone();
             self.prefs.borrow_mut().base = b;
+        }
+        if new.language != old.language {
+            self.set_language(new.language);
         }
         if new.theme != self.theme_mode() {
             self.set_theme_mode(new.theme);
@@ -154,6 +158,7 @@ impl App {
         }
         // Keys read only as goz-gui starts (or as their feature next opens).
         let live: std::collections::BTreeSet<String> = [
+            "language",
             "theme",
             "ontop",
             "status_bar_visible",
@@ -185,10 +190,33 @@ impl App {
         )
         .collect();
         if changed.iter().any(|(k, _)| !live.contains(k)) {
-            problems
-                .push("Some of the settings changed take effect when goz-gui starts again".into());
+            problems.push(
+                crate::text::tr(
+                    "Some of the settings changed take effect when goz-gui starts again",
+                )
+                .into(),
+            );
         }
         self.settings_changed();
+    }
+
+    /// The interface's language as the settings have it (Options > General).
+    pub fn language(&self) -> crate::text::Lang {
+        self.prefs.borrow().base.language
+    }
+
+    /// Options > General's Language: kept in the settings, and put in place
+    /// at once (the window's text is made again in it).
+    pub fn set_language(&self, lang: crate::text::Lang) {
+        let before = crate::text::lang();
+        if self.language() != lang {
+            self.prefs.borrow_mut().base.language = lang;
+            self.settings_changed();
+        }
+        crate::text::set(lang);
+        if crate::text::lang() != before {
+            self.relanguage();
+        }
     }
 
     /// Changes the tray and hotkey settings as `change` says (the UI and
@@ -202,9 +230,9 @@ impl App {
         let taken = self.apply_background(b);
         self.prefs.borrow_mut().base.background = b;
         if !taken.is_empty() {
-            problems.push(format!(
+            problems.push(crate::text::fmt(
                 "Another program already uses the {} hotkey",
-                taken.join(" and ")
+                &[&taken.join(" and ")],
             ));
         }
     }

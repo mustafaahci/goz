@@ -323,7 +323,8 @@ impl List {
 
     /// Reads a file's bytes (UTF-8, with or without a byte order mark).
     pub fn parse(bytes: &[u8]) -> Result<List, String> {
-        let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_owned())?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| crate::text::tr("it is not UTF-8 text").to_owned())?;
         let checked = csv::parse_checked(text);
         if let Some(problem) = checked.problem() {
             return Err(problem);
@@ -335,7 +336,7 @@ impl List {
         };
         let names: Vec<String> = header.iter().map(|f| f.text.trim().to_owned()).collect();
         let Some(name_at) = names.iter().position(|n| n.eq_ignore_ascii_case("Name")) else {
-            return Err("its first line names no Name column".into());
+            return Err(crate::text::tr("its first line names no Name column").into());
         };
         let known = |n: &str| COLUMNS.iter().any(|c| c.eq_ignore_ascii_case(n));
         let extra_columns: Vec<String> = names
@@ -444,7 +445,7 @@ pub fn name_problem(list: &[FilterDef], name: &str, editing: Option<usize>) -> O
             .iter()
             .enumerate()
             .any(|(i, d)| Some(i) != editing && d.name.trim().eq_ignore_ascii_case(trimmed));
-    taken.then(|| format!("There is already a filter named {trimmed}."))
+    taken.then(|| crate::text::fmt("There is already a filter named {}.", &[&trimmed]))
 }
 
 /// `text` kept for the rest of the process: the names `Filter::title`
@@ -643,13 +644,17 @@ pub fn read(path: Option<PathBuf>) -> Store {
             } else {
                 "the filters start from the defaults"
             };
-            store.note = Some(format!(
-                "The filters could not be read ({why}); the file was kept as {name} and {then}"
+            store.note = Some(crate::text::fmt(
+                "The filters could not be read ({}); the file was kept as {} and {}",
+                &[&why, &name, &crate::text::tr(then)],
             ));
             store.list = backup.unwrap_or_default();
         }
         Loaded::Unreadable(why) => {
-            store.note = Some(format!("The filters could not be read: {why}"));
+            store.note = Some(crate::text::fmt(
+                "The filters could not be read: {}",
+                &[&why],
+            ));
             store.unreadable = Some(why);
         }
     }
@@ -747,12 +752,15 @@ pub fn write_job(backup: bool) -> Result<Option<(PathBuf, String, Option<Vec<u8>
         return Ok(None);
     }
     if let Some(why) = &s.store.unreadable {
-        return Err(format!(
-            "{FILE_NAME} could not be read, so goz-gui does not write over it: {why}"
+        return Err(crate::text::fmt(
+            "{} could not be read, so goz-gui does not write over it: {}",
+            &[&FILE_NAME, &why],
         ));
     }
     let Some(path) = s.store.path.clone() else {
-        return Err("The filters could not be saved: goz-gui has no data folder.".into());
+        return Err(
+            crate::text::tr("The filters could not be saved: goz-gui has no data folder.").into(),
+        );
     };
     let previous = if backup {
         s.store.previous.clone()

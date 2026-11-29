@@ -438,7 +438,7 @@ impl Session {
         let windows: &[Json] = match doc {
             Json::Array(items) => items,
             Json::Object(_) => core::slice::from_ref(doc),
-            _ => return Err("it is not a session (no window in it)".into()),
+            _ => return Err(crate::text::tr("it is not a session (no window in it)").into()),
         };
         let Some(win) = windows
             .iter()
@@ -448,7 +448,7 @@ impl Session {
             return Ok(None);
         };
         if !matches!(win, Json::Object(_)) {
-            return Err("it is not a session (a window is not an object)".into());
+            return Err(crate::text::tr("it is not a session (a window is not an object)").into());
         }
         let all = win.get("tabs").and_then(Json::as_array).unwrap_or_default();
         let cursel = int(win, "tab_cursel").and_then(|i| usize::try_from(i).ok());
@@ -564,21 +564,24 @@ pub fn load(path: &Path) -> (Option<Session>, Option<String>) {
                 .unwrap_or_default();
             let session = backup.flatten();
             let note = if session.is_some() {
-                format!(
-                    "The session file could not be read ({why}); it was kept as {name} and its \
-                     backup was used"
+                crate::text::fmt(
+                    "The session file could not be read ({}); it was kept as {} and its backup was used",
+                    &[&why, &name],
                 )
             } else {
-                format!(
-                    "The session file could not be read ({why}); it was kept as {name}, and there \
-                     is no previous session"
+                crate::text::fmt(
+                    "The session file could not be read ({}); it was kept as {}, and there is no previous session",
+                    &[&why, &name],
                 )
             };
             (session, Some(note))
         }
         Loaded::Unreadable(why) => (
             None,
-            Some(format!("The session file could not be read: {why}")),
+            Some(crate::text::fmt(
+                "The session file could not be read: {}",
+                &[&why],
+            )),
         ),
     }
 }
@@ -650,9 +653,9 @@ impl SessionFile {
             Loaded::Read(same, bytes) => (same, Some(bytes)),
             Loaded::Missing | Loaded::Recovered { .. } => (false, None),
             Loaded::Unreadable(why) => {
-                return Err(format!(
-                    "{} could not be read, so goz-gui does not write over it: {why}",
-                    path.display()
+                return Err(crate::text::fmt(
+                    "{} could not be read, so goz-gui does not write over it: {}",
+                    &[&path.display(), &why],
                 ));
             }
         };
@@ -660,8 +663,12 @@ impl SessionFile {
             return Ok(None);
         }
         let previous = previous.as_deref().filter(|_| self.backup);
-        file::write(path, text.as_bytes(), previous)
-            .map_err(|e| format!("The session could not be saved to {}: {e}", path.display()))
+        file::write(path, text.as_bytes(), previous).map_err(|e| {
+            crate::text::fmt(
+                "The session could not be saved to {}: {}",
+                &[&path.display(), &e],
+            )
+        })
     }
 }
 

@@ -21,7 +21,7 @@ pub const WRAPPED_TO_BOTTOM: &str = "Reached top of results, continued from the 
 
 /// Everything's "not found" message for `text`.
 pub fn not_found(text: &str) -> String {
-    format!("The following specified text was not found: {text}")
+    crate::text::fmt("The following specified text was not found: {}", &[&text])
 }
 
 /// One unit of a wildcard pattern.

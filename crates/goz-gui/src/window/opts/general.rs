@@ -11,7 +11,10 @@
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::integration::{self, Shortcut};
-use crate::options::{Page, Rows, checked, order, set_check};
+use crate::options::{
+    Page, Rows, checked, combo_value, fill_combo, order, select_combo, set_check,
+};
+use crate::text::Lang;
 use crate::window::App;
 
 /// Everything's control ids.
@@ -21,6 +24,14 @@ const START_MENU: u16 = 1056;
 const DESKTOP: u16 = 1058;
 const URL: u16 = 1062;
 const EFU: u16 = 1063;
+
+/// goz-gui's own: the interface's language.
+const LANGUAGE: u16 = 1100;
+
+/// What the Language list offers: the system's, English, Chinese.
+fn languages() -> Vec<(Lang, &'static str)> {
+    Lang::ALL.iter().map(|&l| (l, l.label())).collect()
+}
 
 pub(super) struct General;
 
@@ -83,7 +94,8 @@ impl Page for General {
     }
 
     fn build(&self, rows: &mut Rows<'_>) {
-        rows.check(STARTUP, "&Start goz-gui on system startup")
+        rows.combo("&Language:", LANGUAGE, 60, 100)
+            .check(STARTUP, "&Start goz-gui on system startup")
             .check(
                 FOLDER_ITEM,
                 "Show \"Search goz...\" folder context &menu item",
@@ -94,7 +106,8 @@ impl Page for General {
             .check(EFU, "EFU &file association");
     }
 
-    fn fill(&self, _app: &App, page: HWND) {
+    fn fill(&self, app: &App, page: HWND) {
+        fill_combo(page, LANGUAGE, &languages(), app.language());
         for item in &ITEMS {
             set_check(page, item.id, (item.has)());
         }
@@ -102,17 +115,19 @@ impl Page for General {
 
     /// Only what was changed is touched: a box left as it was leaves what
     /// is there alone.
-    fn apply(&self, _app: &App, page: HWND, problems: &mut Vec<String>) {
+    fn apply(&self, app: &App, page: HWND, problems: &mut Vec<String>) {
+        app.set_language(combo_value(page, LANGUAGE, &languages()));
         for item in &ITEMS {
             let on = checked(page, item.id);
             if on != (item.has)() && !(item.set)(on) {
-                problems.push(item.failed.into());
+                problems.push(crate::text::tr(item.failed).into());
             }
         }
     }
 
-    /// Everything's: none of them.
+    /// Everything's: none of them; the language is the system's.
     fn defaults(&self, page: HWND) {
+        select_combo(page, LANGUAGE, &languages(), Lang::System);
         for item in &ITEMS {
             set_check(page, item.id, false);
         }

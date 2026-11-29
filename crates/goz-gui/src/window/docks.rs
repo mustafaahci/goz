@@ -875,7 +875,7 @@ impl App {
 
     /// Puts the registered panes' items in the View menu (Everything's,
     /// in its order, a group of their own after Status Bar).
-    fn update_pane_menu(&self) {
+    pub(super) fn update_pane_menu(&self) {
         let mut items: Vec<(u32, u16, &'static str)> = self
             .docks
             .borrow()
@@ -888,13 +888,13 @@ impl App {
             .collect();
         items.sort_by_key(|&(rank, ..)| rank);
         let items: Vec<(u16, &str)> = items.into_iter().map(|(_, c, l)| (c, l)).collect();
-        menu::set_pane_items(self.menus.view, &items);
+        menu::set_pane_items(self.menus.get().view, &items);
         self.update_pane_menu_checks();
     }
 
     /// Checks the View menu's pane items of the open panes.
     fn update_pane_menu_checks(&self) {
-        self.check_pane_items(self.menus.view);
+        self.check_pane_items(self.menus.get().view);
     }
 
     /// Checks pane items in `popup` (a menu about to open).

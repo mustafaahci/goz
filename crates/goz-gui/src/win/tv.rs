@@ -1493,6 +1493,12 @@ pub fn insert_units(
     insert_struct(&busy, &mut ins, &at)
 }
 
+/// Sets tree item `item`'s text to `text`.
+pub fn set_text(item: Item, text: &str) -> bool {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    set_text_units(item, &units)
+}
+
 /// Sets tree item `item`'s text from UTF-16 (up to a NUL, if it has one).
 pub fn set_text_units(item: Item, text: &[u16]) -> bool {
     if !live(item) {

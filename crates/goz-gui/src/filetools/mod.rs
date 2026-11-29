@@ -575,7 +575,7 @@ pub fn hr_text(hr: i32) -> String {
     let text = windows::core::Error::from_hresult(HRESULT(hr)).message();
     let text = text.trim();
     if text.is_empty() {
-        format!("Error 0x{:08X}", hr as u32)
+        crate::text::fmt("Error 0x{}", &[&format!("{:08X}", hr as u32)])
     } else {
         text.to_owned()
     }
@@ -668,7 +668,7 @@ pub fn run(owner: HWND, task: &Task, silent: bool) -> (Outcome, Vec<StepResult>)
         let mut now: Vec<usize> = Vec::new();
         for i in wave {
             match task.checked.then(|| check(&task.steps[i])).flatten() {
-                Some(why) => results[i] = StepResult::Skipped(why.to_owned()),
+                Some(why) => results[i] = StepResult::Skipped(crate::text::tr(why).to_owned()),
                 None => now.push(i),
             }
         }
@@ -957,7 +957,8 @@ fn set_times(path: &[u16], set: &[Set; 3]) -> StepResult {
 }
 
 /// Explorer's name for a shortcut to `name` and its numbered forms:
-/// "name - Shortcut.lnk", "name - Shortcut (2).lnk", ...
+/// "name - Shortcut.lnk", "name - Shortcut (2).lnk", ... Not translated:
+/// it is a file's name on the disk.
 pub fn shortcut_name(name: &str, n: u32) -> String {
     if n <= 1 {
         format!("{name} - Shortcut.lnk")

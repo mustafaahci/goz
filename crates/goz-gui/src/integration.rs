@@ -26,7 +26,9 @@ pub const SHORTCUT_DIR_VAR: &str = "GOZ_GUI_SHORTCUT_DIR";
 
 /// The URL scheme goz-gui answers: `goz:<search>?<options>` (`crate::url`).
 const PROTOCOL: &str = "goz";
-/// The shortcuts' file name, and the tip Explorer shows for them.
+/// The shortcuts' file name, and the tip Explorer shows for them. These and
+/// the registry's words below stay English: they are written to the disk
+/// and the registry, and stay there whatever the interface's language.
 const SHORTCUT_NAME: &str = "goz-gui.lnk";
 const SHORTCUT_TIP: &str = "Search files and folders by name with goz";
 

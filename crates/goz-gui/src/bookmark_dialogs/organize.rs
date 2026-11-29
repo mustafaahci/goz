@@ -117,42 +117,43 @@ pub(super) fn delete_question(
         }
         [Item::Row(r)] => (
             "Delete Bookmark",
-            format!(
+            crate::text::fmt(
                 "Are you sure you want to delete this bookmark?\n\n{}",
-                one_line(list.rows()[*r].name())
+                &[&one_line(list.rows()[*r].name())],
             ),
         ),
         [Item::Folder(f)] => {
             let (bookmarks, folders) = tree.count_below(list, *f);
-            let mut text = format!(
+            let mut text = crate::text::fmt(
                 "Delete the folder \"{}\" and everything in it?",
-                tree.nodes[*f].name()
+                &[&tree.nodes[*f].name()],
             );
             if bookmarks + folders > 0 {
-                text.push_str(&format!(
+                text.push_str(&crate::text::fmt(
                     "\n\nIt holds {} and {}.",
-                    plural(bookmarks, "bookmark"),
-                    plural(folders, "folder")
+                    &[
+                        &plural(bookmarks, "bookmark", "bookmarks"),
+                        &plural(folders, "folder", "folders"),
+                    ],
                 ));
             }
             ("Delete Folder", text)
         }
         _ => {
-            let mut text = format!("Delete the {} selected items?", items.len());
+            let mut text = crate::text::fmt("Delete the {} selected items?", &[&items.len()]);
             if items.iter().any(|i| matches!(i, Item::Folder(_))) {
-                text.push_str("\n\nA folder goes with everything in it.");
+                text.push_str(crate::text::tr("\n\nA folder goes with everything in it."));
             }
             ("Delete Bookmarks", text)
         }
     }
 }
 
-fn plural(n: usize, what: &str) -> String {
-    if n == 1 {
-        format!("1 {what}")
-    } else {
-        format!("{n} {what}s")
-    }
+fn plural(n: usize, one: &str, many: &str) -> String {
+    crate::text::fmt(
+        "{} {}",
+        &[&n, &crate::text::tr(if n == 1 { one } else { many })],
+    )
 }
 
 /// The rows the list shows: what folder `node` holds, or, with a `filter`,
@@ -294,7 +295,7 @@ impl Organize<'_> {
                 cx: width * dpi / 96,
                 ..Default::default()
             };
-            lv::insert_column(list, i as i32, col, Some(title));
+            lv::insert_column(list, i as i32, col, Some(crate::text::tr(title)));
         }
         let tree = Organize::tree_view(dlg);
         if let Some(icons) = self.icons.list {
@@ -751,13 +752,16 @@ impl Organize<'_> {
                     inform(
                         dlg,
                         "Import Bookmarks",
-                        &format!("Every bookmark in {} is here already.", path.display()),
+                        &crate::text::fmt(
+                            "Every bookmark in {} is here already.",
+                            &[&path.display()],
+                        ),
                     );
                 }
             }
             Err(why) => warn(
                 dlg,
-                &format!("{} could not be imported: {why}.", path.display()),
+                &crate::text::fmt("{} could not be imported: {}.", &[&path.display(), &why]),
             ),
         }
     }
@@ -792,9 +796,9 @@ impl Organize<'_> {
             // back would lose every bookmark not exported.
             warn(
                 dlg,
-                &format!(
+                &crate::text::fmt(
                     "{} is goz-gui's own file. Export the bookmarks to another file or folder.",
-                    path.display()
+                    &[&path.display()],
                 ),
             );
             return;
@@ -803,9 +807,9 @@ impl Organize<'_> {
         if let Err(e) = store::file::write_once(&path, text.as_bytes()) {
             warn(
                 dlg,
-                &format!(
-                    "The bookmarks could not be exported to {}: {e}",
-                    path.display()
+                &crate::text::fmt(
+                    "The bookmarks could not be exported to {}: {}",
+                    &[&path.display(), &e],
                 ),
             );
         }

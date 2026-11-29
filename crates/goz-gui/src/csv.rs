@@ -56,9 +56,12 @@ impl Checked {
     /// Why the text is not well-formed CSV, if it is not.
     pub fn problem(&self) -> Option<String> {
         if self.unclosed {
-            Some("a quoted value in it is never closed (it may be cut short)".into())
+            Some(
+                crate::text::tr("a quoted value in it is never closed (it may be cut short)")
+                    .into(),
+            )
         } else if !self.bad.is_empty() {
-            Some("a value in it has text after its closing quote".into())
+            Some(crate::text::tr("a value in it has text after its closing quote").into())
         } else {
             None
         }
@@ -173,7 +176,7 @@ pub fn cut_short(text: &str) -> bool {
 /// short, if they do.
 pub fn suspect(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
-    cut_short(text).then(|| "its last line is cut short".to_owned())
+    cut_short(text).then(|| crate::text::tr("its last line is cut short").to_owned())
 }
 
 /// Appends one record to `out`, ending with CRLF. A field is quoted when it

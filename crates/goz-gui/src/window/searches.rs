@@ -294,7 +294,7 @@ impl Host for App {
         let wide: Vec<u16> = text.encode_utf16().collect();
         let ok = clipboard::put_text(self.hwnd, &wide);
         if !ok {
-            self.show_note(clipboard::BUSY.into());
+            self.show_note(crate::text::tr(clipboard::BUSY).into());
             sys::beep(MB_ICONWARNING);
         }
         ok

@@ -37,7 +37,7 @@ pub struct Ini {
 pub fn decode(bytes: &[u8]) -> Result<String, String> {
     let text = if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
         if rest.len() % 2 != 0 {
-            return Err("it is UTF-16 with an odd number of bytes".into());
+            return Err(crate::text::tr("it is UTF-16 with an odd number of bytes").into());
         }
         let units: Vec<u16> = rest
             .as_chunks::<2>()
@@ -45,13 +45,15 @@ pub fn decode(bytes: &[u8]) -> Result<String, String> {
             .iter()
             .map(|&c| u16::from_le_bytes(c))
             .collect();
-        String::from_utf16(&units).map_err(|_| "it is not valid UTF-16".to_owned())?
+        String::from_utf16(&units)
+            .map_err(|_| crate::text::tr("it is not valid UTF-16").to_owned())?
     } else {
         let rest = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-        String::from_utf8(rest.to_vec()).map_err(|_| "it is not valid UTF-8".to_owned())?
+        String::from_utf8(rest.to_vec())
+            .map_err(|_| crate::text::tr("it is not valid UTF-8").to_owned())?
     };
     if text.contains('\0') {
-        return Err("it holds NUL characters".into());
+        return Err(crate::text::tr("it holds NUL characters").into());
     }
     Ok(text)
 }

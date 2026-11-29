@@ -303,7 +303,7 @@ impl App {
                     self.select_file(&next);
                 }
                 if let Outcome::Failed(why) = &done.outcome {
-                    self.show_note(format!("Could not delete: {why}"));
+                    self.show_note(crate::text::fmt("Could not delete: {}", &[&why]));
                 }
                 self.settle_refresh();
             }
@@ -330,9 +330,13 @@ impl App {
                     clipboard::clear_after_move(self.hwnd, clipboard);
                 }
                 match &done.outcome {
-                    Outcome::Failed(why) => self.show_note(format!("Could not paste: {why}")),
+                    Outcome::Failed(why) => {
+                        self.show_note(crate::text::fmt("Could not paste: {}", &[&why]))
+                    }
                     Outcome::Cancelled => {
-                        self.show_note("Paste stopped: not every item was pasted".into());
+                        self.show_note(
+                            crate::text::tr("Paste stopped: not every item was pasted").into(),
+                        );
                     }
                     Outcome::Done => {}
                 }
@@ -356,7 +360,10 @@ impl App {
                 // The row never changed: it shows the old name still.
                 Outcome::Failed(why) => {
                     let name = String::from_utf16_lossy(&path[name_start(&path)..]);
-                    self.warn(&format!("Could not rename {name}:\n\n{why}"), "Rename");
+                    self.warn(
+                        &crate::text::fmt("Could not rename {}:\n\n{}", &[&name, &why]),
+                        "Rename",
+                    );
                 }
             },
         }
@@ -772,9 +779,9 @@ impl App {
         let end = z.len() - 1;
         edit::set_sel(self.edit, end as i32, end as i32);
         if paths.len() > 1 && !any {
-            self.show_note(format!(
+            self.show_note(crate::text::fmt(
                 "{} items dropped; goz searches one path at a time, so this is the first",
-                paths.len()
+                &[&paths.len()],
             ));
         }
     }

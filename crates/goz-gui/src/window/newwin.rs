@@ -53,7 +53,10 @@ impl App {
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
             Err(e) => {
-                self.show_note(format!("A new window could not be started: {e}"));
+                self.show_note(crate::text::fmt(
+                    "A new window could not be started: {}",
+                    &[&e],
+                ));
                 return;
             }
         };
@@ -87,7 +90,7 @@ impl App {
             Path::new(&key),
             Box::new(move || {
                 if let Err(why) = spawn(&exe, &args, show as u16, front) {
-                    let text = format!("A new window could not be started: {why}");
+                    let text = crate::text::fmt("A new window could not be started: {}", &[&why]);
                     // Freed again if the window is gone.
                     parcel::post(hwnd as HWND, WM_NEW_WINDOW_FAILED, 0, text);
                 }

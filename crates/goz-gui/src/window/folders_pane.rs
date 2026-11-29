@@ -140,11 +140,11 @@ const SUBFOLDERS_TIP_ON: &str = "Search the folder's subfolders too. Unticked, o
 
 /// The tooltip as gozd's syntax says.
 fn subfolders_tip() -> &'static str {
-    if crate::client::boolean_syntax() {
+    crate::text::tr(if crate::client::boolean_syntax() {
         SUBFOLDERS_TIP_ON
     } else {
         SUBFOLDERS_TIP
-    }
+    })
 }
 
 /// How far a node's subfolders are.
@@ -193,9 +193,9 @@ struct Node {
 /// The text of the item counting `n` subfolders the tree leaves out.
 fn more_label(n: usize) -> Vec<u16> {
     let text = if n == 1 {
-        "1 more folder".to_owned()
+        crate::text::tr("1 more folder").to_owned()
     } else {
-        format!("{} more folders", crate::format::grouped(n as u64))
+        crate::text::fmt("{} more folders", &[&crate::format::grouped(n as u64)])
     };
     text.encode_utf16().collect()
 }
@@ -282,7 +282,7 @@ impl FoldersPane {
     /// The Subfolders box and its label in the bar: where the tooltip is;
     /// 96 px at 100 %, or as far as the label goes in a wider font.
     fn subfolders_rect(app: &App, bar: &RECT) -> RECT {
-        let label: Vec<u16> = "Subfolders".encode_utf16().collect();
+        let label: Vec<u16> = crate::text::tr("Subfolders").encode_utf16().collect();
         let font = app.part_font(crate::colors::Item::FoldersSidebar, false);
         // The screen's DC, measured in with the font and given back with
         // its old one (the guards drop in turn).
@@ -1173,7 +1173,7 @@ impl FoldersPane {
             gdi::line_to(hdc, left + s(5), top + s(9));
             gdi::line_to(hdc, left + s(10), top + s(3));
         }
-        let text: Vec<u16> = "Subfolders".encode_utf16().collect();
+        let text: Vec<u16> = crate::text::tr("Subfolders").encode_utf16().collect();
         let mut rc = RECT {
             left: left + side + app.scale(5),
             right: bar.right - app.scale(2),
@@ -1612,6 +1612,12 @@ impl crate::pane::PaneContent for FoldersPane {
         );
         theme_tip(self.tip.get(), dark);
         win::invalidate(self.tree.get(), None, true);
+    }
+
+    fn event(&self, app: &App, event: crate::pane::PaneEvent) {
+        if matches!(event, crate::pane::PaneEvent::Relanguage) {
+            self.syntax_changed(app);
+        }
     }
 
     fn dpi(&self, app: &App, _dpi: u32) {

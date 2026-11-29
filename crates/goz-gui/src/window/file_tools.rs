@@ -42,7 +42,8 @@ use crate::win::menu::By;
 use crate::win::{self, lv, sys};
 
 /// The name a new folder gets, numbered by Windows when taken (Everything's
-/// "New folder", "New folder (2)").
+/// "New folder", "New folder (2)"). Not translated: it is a name on the
+/// disk, not a word of the interface.
 const NEW_FOLDER_NAME: &str = "New folder";
 /// The timer that looks for a new folder's row, to rename it in place.
 pub(super) const TIMER_NEW_FOLDER: usize = F5_TIMER;
@@ -97,7 +98,8 @@ impl Tools {
 fn set_item(menu: HMENU, id: u16, text: &str, enabled: bool) {
     let state = if enabled { MFS_ENABLED } else { MFS_GRAYED };
     // By command; Windows copies the text.
-    win::menu::set_item(menu, By::Command(u32::from(id)), Some(text), Some(state));
+    let label = crate::text::menu_label(crate::text::lang(), text);
+    win::menu::set_item(menu, By::Command(u32::from(id)), Some(&label), Some(state));
 }
 
 fn beep() {
@@ -117,10 +119,13 @@ fn landed(results: &[StepResult]) -> Option<String> {
         .count();
     match n {
         0 => None,
-        1 => Some("1 item merged into or replaced one of its name: it cannot be undone".into()),
-        n => Some(format!(
+        1 => Some(
+            crate::text::tr("1 item merged into or replaced one of its name: it cannot be undone")
+                .into(),
+        ),
+        n => Some(crate::text::fmt(
             "{} items merged into or replaced ones of their names: they cannot be undone",
-            crate::format::grouped(n as u64)
+            &[&crate::format::grouped(n as u64)],
         )),
     }
 }
@@ -150,17 +155,32 @@ fn trouble(what: &str, results: &[StepResult]) -> Option<String> {
     }
     let why = why?;
     let items = if failed == 1 { "item" } else { "items" };
-    Some(format!(
-        "Could not {what} {} {items}: {why}",
-        crate::format::grouped(failed as u64)
+    Some(crate::text::fmt(
+        "Could not {} {} {}: {}",
+        &[
+            &crate::text::tr(what),
+            &crate::format::grouped(failed as u64),
+            &crate::text::tr(items),
+            &why,
+        ],
     ))
+}
+
+/// What the status bar says when an undo (`verb` "undo") or a redo stopped
+/// with `left` of its items not done and no step to blame.
+fn stopped(verb: &str, left: usize) -> String {
+    let what = crate::text::tr(if verb == "undo" { "Undo" } else { "Redo" });
+    match left {
+        1 => crate::text::fmt("{} stopped: 1 item was not done", &[&what]),
+        n => crate::text::fmt("{} stopped: {} items were not done", &[&what, &n]),
+    }
 }
 
 impl App {
     /// The window starts: the Edit menu gets the tools' items, in
     /// Everything's places.
     pub(super) fn start_file_tools(&self) {
-        let edit = self.menus.edit;
+        let edit = self.menus.get().edit;
         menu::add_items(
             edit,
             None,
@@ -199,7 +219,7 @@ impl App {
     /// A menu is about to open: Undo and Redo say what they would undo or
     /// redo, and the tools that act on the selection are greyed without one.
     pub(super) fn file_tools_menu_popup(&self, popup: HMENU) {
-        if popup == self.menus.edit {
+        if popup == self.menus.get().edit {
             let (undo, redo) = {
                 let s = self.file_tools.stack.borrow();
                 (
@@ -544,11 +564,11 @@ impl App {
             return;
         }
         self.show_note(if n == 1 {
-            "1 item inside a selected folder moves with its folder".into()
+            crate::text::tr("1 item inside a selected folder moves with its folder").into()
         } else {
-            format!(
+            crate::text::fmt(
                 "{} items inside selected folders move with their folders",
-                crate::format::grouped(n as u64)
+                &[&crate::format::grouped(n as u64)],
             )
         });
     }
@@ -685,9 +705,9 @@ impl App {
             return;
         }
         let folder = parent(&nf.path).map(text).unwrap_or_default();
-        self.show_note(format!(
-            "Made \"{}\" in {folder}; it is not among the results of this search",
-            text(crate::filetools::name_of(&nf.path))
+        self.show_note(crate::text::fmt(
+            "Made \"{}\" in {}; it is not among the results of this search",
+            &[&text(crate::filetools::name_of(&nf.path)), &folder],
         ));
     }
 
@@ -840,14 +860,15 @@ impl App {
                     Action::CreateShortcut => "make a shortcut to",
                 };
                 match (&outcome, trouble(what, &results)) {
-                    (Outcome::Cancelled, _) => self.show_note(format!(
+                    (Outcome::Cancelled, _) => self.show_note(crate::text::fmt(
                         "{} stopped: not every item was done",
-                        action.label()
+                        &[&crate::text::tr(action.label())],
                     )),
                     (_, Some(note)) => self.show_note(note),
-                    (Outcome::Failed(why), None) => {
-                        self.show_note(format!("Could not {what}: {why}"))
-                    }
+                    (Outcome::Failed(why), None) => self.show_note(crate::text::fmt(
+                        "Could not {}: {}",
+                        &[&crate::text::tr(what), &why],
+                    )),
                     _ => {
                         if let Some(note) = landed(&results) {
                             self.show_note(note);
@@ -899,13 +920,7 @@ impl App {
             }
             return;
         }
-        let note = trouble(verb, results).unwrap_or_else(|| {
-            format!(
-                "{} stopped: {} items were not done",
-                if verb == "undo" { "Undo" } else { "Redo" },
-                left.items.len()
-            )
-        });
+        let note = trouble(verb, results).unwrap_or_else(|| stopped(verb, left.items.len()));
         self.show_note(note);
     }
 
@@ -1027,3 +1042,14 @@ impl undo_dialog::Host for App {
 
 // The commands are the feature's own range, clear of every other.
 const _: () = assert!(cmd::UNDO >= menu::F5_FIRST && cmd::LAST < menu::F6_FIRST);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_undo_says_how_many_items_were_not_done() {
+        assert_eq!(stopped("undo", 1), "Undo stopped: 1 item was not done");
+        assert_eq!(stopped("redo", 3), "Redo stopped: 3 items were not done");
+    }
+}

@@ -19,7 +19,7 @@ use ini::Ini;
 /// `a` and `b` as one note for the user.
 pub fn join_notes(a: Option<String>, b: Option<String>) -> Option<String> {
     match (a, b) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (Some(a), Some(b)) => Some(crate::text::fmt("{}; {}", &[&a, &b])),
         (a, b) => a.or(b),
     }
 }
@@ -124,24 +124,27 @@ fn merge_and_write(
             why,
             ..
         } => {
-            note = Some(format!(
-                "The settings file could not be read ({why}); it was kept as {} and {}",
-                moved_to
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                if backup.is_some() {
-                    "its backup was used"
-                } else {
-                    "the settings read at startup were used"
-                }
+            note = Some(crate::text::fmt(
+                "The settings file could not be read ({}); it was kept as {} and {}",
+                &[
+                    &why,
+                    &moved_to
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    &crate::text::tr(if backup.is_some() {
+                        "its backup was used"
+                    } else {
+                        "the settings read at startup were used"
+                    }),
+                ],
             ));
             (backup.unwrap_or_else(|| base.clone()), None)
         }
         Loaded::Unreadable(why) => {
-            return Err(format!(
-                "{} could not be read, so goz-gui does not write over it: {why}",
-                path.display()
+            return Err(crate::text::fmt(
+                "{} could not be read, so goz-gui does not write over it: {}",
+                &[&path.display(), &why],
             ));
         }
     };
@@ -161,7 +164,12 @@ fn merge_and_write(
         text.as_bytes(),
         previous.as_deref().filter(|_| backup),
     )
-    .map_err(|e| format!("The settings could not be saved to {}: {e}", path.display()))?;
+    .map_err(|e| {
+        crate::text::fmt(
+            "The settings could not be saved to {}: {}",
+            &[&path.display(), &e],
+        )
+    })?;
     Ok(join_notes(note, kept))
 }
 

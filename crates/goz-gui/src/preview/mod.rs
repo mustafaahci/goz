@@ -236,13 +236,16 @@ impl Target {
         if !row.is_dir
             && let Some(size) = row.size
         {
-            push_line(&mut details, &format!("Size: {}", format::size_auto(size)));
+            push_line(
+                &mut details,
+                &crate::text::fmt("Size: {}", &[&format::size_auto_shown(size)]),
+            );
         }
         if let Some(mtime) = row.mtime {
             let mut date = Vec::new();
             format::date(mtime, &mut date);
             if !date.is_empty() {
-                push_line(&mut details, "Date modified: ");
+                push_line(&mut details, crate::text::tr("Date modified: "));
                 details.extend(date);
             }
         }
@@ -807,11 +810,11 @@ impl PreviewPane {
         let view = self.view.borrow();
         match &*view {
             View::Empty => {
-                let note: Vec<u16> = NOTHING_SELECTED.encode_utf16().collect();
+                let note: Vec<u16> = crate::text::tr(NOTHING_SELECTED).encode_utf16().collect();
                 caption(app, hdc, rc, None, &[(&note, pal.dim)]);
             }
             View::Loading => {
-                let note: Vec<u16> = LOADING.encode_utf16().collect();
+                let note: Vec<u16> = crate::text::tr(LOADING).encode_utf16().collect();
                 caption(app, hdc, rc, None, &[(name, ink.fg), (&note, pal.dim)]);
             }
             View::Message(why) => {
@@ -825,7 +828,7 @@ impl PreviewPane {
             } => {
                 let details: &[u16] = target.as_ref().map_or(&[], |t| &t.details);
                 let mut lines = vec![(name, ink.fg), (details, pal.dim)];
-                let online: Vec<u16> = ONLINE_ONLY.encode_utf16().collect();
+                let online: Vec<u16> = crate::text::tr(ONLINE_ONLY).encode_utf16().collect();
                 if *online_only {
                     lines.push((&online, pal.dim));
                 }
@@ -1294,7 +1297,8 @@ impl PaneContent for PreviewPane {
         match event {
             PaneEvent::SelectionChanged
             | PaneEvent::SearchChanged
-            | PaneEvent::ResultsChanged { .. } => {
+            | PaneEvent::ResultsChanged { .. }
+            | PaneEvent::Relanguage => {
                 if self.window_shown.get() {
                     self.soon();
                 }

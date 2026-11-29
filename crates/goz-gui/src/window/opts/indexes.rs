@@ -6,7 +6,9 @@
 //! answer comes, then gozd's settings, or (a gozd that cannot report them)
 //! every switch greyed with the reason. Apply sends only what changed, then
 //! reads the settings back, so the page never shows a change gozd did not
-//! make; the status bar says how it went.
+//! make; the status bar says how it went. A page made again while Apply is
+//! under way (a new language makes every page again) waits for that answer
+//! rather than ask gozd before the change is in.
 //!
 //! goz always indexes file sizes and dates modified, so those two stay on
 //! and greyed. The database location, the multi-user database file name,
@@ -14,16 +16,17 @@
 //! gozd to set: they are shown greyed, as Everything lays the page out.
 
 use std::cell::Cell;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BS_AUTOCHECKBOX, ES_AUTOHSCROLL, ES_NUMBER, WM_APP, WS_EX_CLIENTEDGE, WS_TABSTOP,
+    BS_AUTOCHECKBOX, ES_AUTOHSCROLL, ES_NUMBER, WM_APP, WM_DESTROY, WS_EX_CLIENTEDGE, WS_TABSTOP,
 };
 
 use crate::dialog::Class;
-use crate::indexes::{IndexConfig, IndexSettings, Key};
+use crate::indexes::{IndexChange, IndexConfig, IndexSettings, Key};
 use crate::options::{Page, RESTORE, Rows, checked, enable, order, set_check, set_text};
 use crate::win::{self, Msg, parcel};
 use crate::window::App;
@@ -96,56 +99,187 @@ enum Known {
     Unavailable(String),
 }
 
+/// The page's requests to the settings' source, shared with the threads
+/// that run them: which window hears of an answer, and which answer it
+/// shows.
+///
+/// Every request (the page asking as it is made, or Apply's change and
+/// read-back) takes the next number, and only the latest one answered
+/// counts: an older answer that comes after it is dropped. The window told
+/// is the page's as made last, so a page made again while a request is
+/// under way hears of its answer in place of the window it was started
+/// for.
+#[derive(Debug, Default)]
+struct Requests {
+    /// The page's window as made now; 0 while there is none.
+    page: usize,
+    /// The number of the last request started (the first is 1).
+    started: u64,
+    /// The number of the latest request answered.
+    answered: u64,
+    /// That answer, until the page takes it.
+    answer: Option<Result<IndexConfig, String>>,
+}
+
+impl Requests {
+    /// A request starts: its number.
+    fn start(&mut self) -> u64 {
+        self.started += 1;
+        self.started
+    }
+
+    /// Request `n`, the last started, could not be run: nothing waits for
+    /// it.
+    fn unstart(&mut self, n: u64) {
+        if n == self.started && n > self.answered {
+            self.started -= 1;
+        }
+    }
+
+    /// Whether the last request started has not answered yet.
+    fn waiting(&self) -> bool {
+        self.answered < self.started
+    }
+
+    /// The page's window was made: it hears of the answers from now on.
+    /// True when it must ask gozd. While a request is under way it waits
+    /// for that answer instead: a read of its own could reach gozd before
+    /// Apply's change and show the settings from before it.
+    fn made(&mut self, page: usize) -> bool {
+        self.page = page;
+        !self.waiting()
+    }
+
+    /// The page's window `page` is going: no window hears of an answer
+    /// until the page is made again.
+    fn gone(&mut self, page: usize) {
+        if self.page == page {
+            self.page = 0;
+        }
+    }
+
+    /// Request `n` answered `got`. Kept unless a later request answered
+    /// first; then the window to tell, if the page has one.
+    fn answered(&mut self, n: u64, got: Result<IndexConfig, String>) -> Option<usize> {
+        if n <= self.answered {
+            return None;
+        }
+        self.answered = n;
+        self.answer = Some(got);
+        (self.page != 0).then_some(self.page)
+    }
+}
+
 pub(super) struct Indexes {
     source: Arc<dyn IndexSettings>,
-    /// The source's last answer, from its thread.
-    answer: Arc<Mutex<Option<Result<IndexConfig, String>>>>,
+    /// The page's requests, shared with their threads.
+    requests: Arc<Mutex<Requests>>,
     /// The settings as gozd has them (what Apply changes from).
     loaded: Cell<Option<IndexConfig>>,
 }
 
 impl Indexes {
     pub(super) fn new() -> Indexes {
+        Indexes::over(crate::indexes::source())
+    }
+
+    fn over(source: Arc<dyn IndexSettings>) -> Indexes {
         Indexes {
-            source: crate::indexes::source(),
-            answer: Arc::new(Mutex::new(None)),
+            source,
+            requests: Arc::new(Mutex::new(Requests::default())),
             loaded: Cell::new(None),
         }
     }
 
-    /// Asks the source on a thread of its own; `page` hears when it said.
-    fn ask(&self, page: HWND) {
+    fn requests(&self) -> MutexGuard<'_, Requests> {
+        self.requests.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `work` on the source on a thread of its own, as the page's
+    /// latest request. Its answer is kept for the page (unless a later
+    /// request's came first) and the page's window as made by then hears
+    /// of it; then `then` runs with the rest of what `work` gave. `None` if
+    /// no thread could be had.
+    fn request<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&dyn IndexSettings) -> (Result<IndexConfig, String>, T) + Send + 'static,
+        then: impl FnOnce(T) + Send + 'static,
+    ) -> Option<JoinHandle<()>> {
         let source = Arc::clone(&self.source);
-        let answer = Arc::clone(&self.answer);
-        let page = page as usize;
+        let requests = Arc::clone(&self.requests);
+        let n = self.requests().start();
         let spawned = std::thread::Builder::new()
             .name("goz-index-settings".into())
             .spawn(move || {
-                let got = source.get();
-                *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
-                // No payload; a page gone since drops it.
-                win::post_app(page as HWND, WM_LOADED, 0, 0);
+                let (got, rest) = work(&*source);
+                let tell = requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .answered(n, got);
+                if let Some(page) = tell {
+                    // No payload. A page gone since drops it, and the one
+                    // made next asks again.
+                    win::post_app(page as HWND, WM_LOADED, 0, 0);
+                }
+                then(rest);
             });
-        if spawned.is_err() {
+        match spawned {
+            Ok(thread) => Some(thread),
+            Err(_) => {
+                self.requests().unstart(n);
+                None
+            }
+        }
+    }
+
+    /// Asks the source; the page hears when it said.
+    fn ask(&self, page: HWND) {
+        if self.request(|source| (source.get(), ()), |()| {}).is_none() {
             show(
-                page as HWND,
-                &Known::Unavailable("The settings could not be read.".into()),
+                page,
+                &Known::Unavailable(crate::text::tr("The settings could not be read.").into()),
             );
         }
+    }
+
+    /// Sends `change` to the source, then reads the settings back so the
+    /// page shows what gozd has; window `hwnd` is told how it went.
+    fn send(&self, change: IndexChange, hwnd: HWND) -> Option<JoinHandle<()>> {
+        let hwnd = hwnd as usize;
+        self.request(
+            move |source| {
+                let said = match source.set(&change) {
+                    Ok(done) => done,
+                    Err(why) => {
+                        crate::text::fmt("gozd's index settings were not changed: {}", &[&why])
+                    }
+                };
+                (source.get(), said)
+            },
+            move |said| {
+                // The window claims the text with the message; it is
+                // dropped if the message could not be posted.
+                parcel::post(hwnd as HWND, crate::window::WM_INDEX_SET, 0, said);
+            },
+        )
     }
 }
 
 /// The note under the switches.
 fn note_of(known: &Known) -> String {
     match known {
-        Known::Asking => format!("Asking gozd for its index settings…\n\n{ALWAYS}"),
-        Known::Settings(_) => format!(
-            "These are gozd's settings, for every user of this computer; changing them \
-             takes goz-gui run as administrator.\n\n{ALWAYS}"
+        Known::Asking => crate::text::fmt(
+            "Asking gozd for its index settings…\n\n{}",
+            &[&crate::text::tr(ALWAYS)],
         ),
-        Known::Unavailable(why) => {
-            format!("{why} Until then they cannot be shown or changed here.\n\n{ALWAYS}")
-        }
+        Known::Settings(_) => crate::text::fmt(
+            "These are gozd's settings, for every user of this computer; changing them takes goz-gui run as administrator.\n\n{}",
+            &[&crate::text::tr(ALWAYS)],
+        ),
+        Known::Unavailable(why) => crate::text::fmt(
+            "{} Until then they cannot be shown or changed here.\n\n{}",
+            &[&why, &crate::text::tr(ALWAYS)],
+        ),
     }
 }
 
@@ -375,10 +509,14 @@ impl Page for Indexes {
 
     fn fill(&self, _app: &App, page: HWND) {
         // The last answer while the dialog is open; asked again each time
-        // the page is made (gozd may have changed meanwhile).
+        // the page is made (gozd may have changed meanwhile), unless Apply
+        // is still under way: its read-back is the answer then.
         self.loaded.set(None);
         show(page, &Known::Asking);
-        self.ask(page);
+        let must_ask = self.requests().made(page as usize);
+        if must_ask {
+            self.ask(page);
+        }
     }
 
     /// Greyed: everything until gozd's settings are known; a fast sort
@@ -405,26 +543,8 @@ impl Page for Indexes {
         if change.is_empty() {
             return;
         }
-        let source = Arc::clone(&self.source);
-        let answer = Arc::clone(&self.answer);
-        let (hwnd, page_h) = (app.hwnd as usize, page as usize);
-        let spawned = std::thread::Builder::new()
-            .name("goz-index-settings".into())
-            .spawn(move || {
-                let said = match source.set(&change) {
-                    Ok(done) => done,
-                    Err(why) => format!("gozd's index settings were not changed: {why}"),
-                };
-                // Read back, so the page shows what gozd has.
-                let got = source.get();
-                *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
-                win::post_app(page_h as HWND, WM_LOADED, 0, 0);
-                // The window claims the text with the message; it is
-                // dropped if the message could not be posted.
-                parcel::post(hwnd as HWND, crate::window::WM_INDEX_SET, 0, said);
-            });
-        if spawned.is_err() {
-            problems.push("gozd's index settings could not be changed".into());
+        if self.send(change, app.hwnd).is_none() {
+            problems.push(crate::text::tr("gozd's index settings could not be changed").into());
         }
     }
 
@@ -440,14 +560,14 @@ impl Page for Indexes {
     }
 
     fn message(&self, _app: &App, page: HWND, m: &Msg) -> Option<isize> {
+        if m.id == WM_DESTROY {
+            self.requests().gone(page as usize);
+            return None;
+        }
         if m.id != WM_LOADED {
             return None;
         }
-        let got = self
-            .answer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()?;
+        let got = self.requests().answer.take()?;
         let known = match got {
             Ok(c) => {
                 self.loaded.set(Some(c));
@@ -467,6 +587,8 @@ impl Page for Indexes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     #[test]
     fn the_note_says_what_the_page_knows() {
@@ -474,6 +596,127 @@ mod tests {
         let why = note_of(&Known::Unavailable("gozd 0.6.0 cannot.".into()));
         assert!(why.starts_with("gozd 0.6.0 cannot. Until then they cannot be shown"));
         assert!(note_of(&Known::Settings(IndexConfig::default())).contains("administrator"));
+    }
+
+    /// A gozd whose change waits until the test lets it through, as one
+    /// behind an administrator prompt does, and that counts its reads.
+    struct Slow {
+        config: Mutex<IndexConfig>,
+        reads: AtomicUsize,
+        go: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl IndexSettings for Slow {
+        fn get(&self) -> Result<IndexConfig, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(*self.config.lock().unwrap())
+        }
+
+        fn set(&self, change: &IndexChange) -> Result<String, String> {
+            self.go.lock().unwrap().recv().map_err(|e| e.to_string())?;
+            let mut c = self.config.lock().unwrap();
+            for (name, on) in change.pairs() {
+                if let Some(k) = Key::named(name) {
+                    c.set(k, on);
+                }
+            }
+            Ok("changed".into())
+        }
+    }
+
+    fn answered(r: &mut Requests, n: u64, c: IndexConfig) -> Option<usize> {
+        r.answered(n, Ok(c))
+    }
+
+    #[test]
+    fn a_page_made_again_during_apply_waits_for_its_answer() {
+        let old = IndexConfig::default();
+        let mut new = old;
+        new.set(Key::IndexAttributes, true);
+        let mut r = Requests::default();
+        // The page is made and asks; gozd answers.
+        assert!(r.made(1));
+        let ask = r.start();
+        assert_eq!(answered(&mut r, ask, old), Some(1));
+        assert_eq!(r.answer.take(), Some(Ok(old)));
+        // Apply starts, then the dialog makes the page again in a new
+        // language: the new window waits for Apply and asks nothing.
+        let apply = r.start();
+        r.gone(1);
+        assert!(!r.made(2));
+        // Apply's read-back goes to the window made again.
+        assert_eq!(answered(&mut r, apply, new), Some(2));
+        assert_eq!(r.answer.take(), Some(Ok(new)));
+        assert!(!r.waiting());
+    }
+
+    #[test]
+    fn an_older_answer_after_a_newer_one_is_dropped() {
+        let old = IndexConfig::default();
+        let mut new = old;
+        new.set(Key::FastExtensionSort, true);
+        let mut r = Requests::default();
+        r.made(1);
+        let first = r.start();
+        let second = r.start();
+        assert_eq!(answered(&mut r, second, new), Some(1));
+        assert_eq!(answered(&mut r, first, old), None);
+        assert_eq!(r.answer, Some(Ok(new)));
+    }
+
+    #[test]
+    fn an_answer_with_no_page_to_tell_is_asked_for_again() {
+        let mut r = Requests::default();
+        r.made(1);
+        let apply = r.start();
+        r.gone(1);
+        // A window that is not the page's now goes without changing that.
+        r.gone(7);
+        assert_eq!(answered(&mut r, apply, IndexConfig::default()), None);
+        // Its message went to no window: the page made next asks.
+        assert!(r.made(2));
+    }
+
+    #[test]
+    fn a_request_that_could_not_start_is_not_waited_for() {
+        let mut r = Requests::default();
+        let n = r.start();
+        r.unstart(n);
+        assert!(!r.waiting());
+        assert!(r.made(1));
+        // One that did start still is.
+        let n = r.start();
+        let later = r.start();
+        r.unstart(later);
+        assert!(r.waiting());
+        assert_eq!(answered(&mut r, n, IndexConfig::default()), Some(1));
+        assert!(!r.waiting());
+    }
+
+    #[test]
+    fn the_page_made_again_shows_what_apply_read_back_from_gozd() {
+        let (go, wait) = mpsc::channel();
+        let slow = Arc::new(Slow {
+            config: Mutex::new(IndexConfig::default()),
+            reads: AtomicUsize::new(0),
+            go: Mutex::new(wait),
+        });
+        let page = Indexes::over(Arc::clone(&slow) as Arc<dyn IndexSettings>);
+        let old = IndexConfig::default();
+        let mut new = old;
+        new.set(Key::IndexDateAccessed, true);
+        // Apply: gozd takes the change only once the test lets it.
+        let apply = page
+            .send(old.change_to(&new), core::ptr::null_mut())
+            .expect("a thread for Apply");
+        // The page made again meanwhile asks nothing of its own.
+        assert!(!page.requests().made(0));
+        go.send(()).unwrap();
+        apply.join().unwrap();
+        assert_eq!(slow.reads.load(Ordering::SeqCst), 1, "Apply's read-back");
+        assert_eq!(page.requests().answer.take(), Some(Ok(new)));
+        // Once it is in, a page made again asks gozd.
+        assert!(page.requests().made(0));
     }
 
     #[test]

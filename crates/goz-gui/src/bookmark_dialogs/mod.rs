@@ -135,7 +135,7 @@ fn fill_tree(view: HWND, tree: &Tree, skip: &[FolderPath], icons: Icons) -> Vec<
         };
         tv::insert(view, parent, tv::After::Last, item, Some(text))
     };
-    let Some(top) = insert(None, TOP_NAME, TOP) else {
+    let Some(top) = insert(None, crate::text::tr(TOP_NAME), TOP) else {
         return made;
     };
     made.push((TOP, top));

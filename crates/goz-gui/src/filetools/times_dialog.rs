@@ -107,8 +107,9 @@ pub fn set_of(g: usize, kind: u8, now: u64, custom: Option<u64>) -> Option<Set> 
 /// What OK says when a Custom date cannot be read: Everything's help text.
 fn bad_date(caption: &str, text: &str) -> String {
     let example = Local::of_filetime(filetime_now()).map_or_else(String::new, Local::iso);
-    format!(
-        "{caption}: \"{text}\" is not a date.\n\nType in an ISO 8601 date:\nYYYY-MM-DDThh:mm:ss\nThe earliest time is used for omitted information.\nFor example: {example}"
+    crate::text::fmt(
+        "{}: \"{}\" is not a date.\n\nType in an ISO 8601 date:\nYYYY-MM-DDThh:mm:ss\nThe earliest time is used for omitted information.\nFor example: {}",
+        &[&crate::text::tr(caption), &text, &example],
     )
 }
 

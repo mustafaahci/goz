@@ -82,7 +82,7 @@ impl App {
             if i == first_pane {
                 win::menu::append(popup, &NewItem::separator());
             }
-            let item = NewItem::command(u32::from(*cmd), label).state(check);
+            let item = NewItem::command(u32::from(*cmd), crate::text::tr(label)).state(check);
             win::menu::append(popup, &item);
         }
         // Shown (or, in a test's dump, written out) while no state of the

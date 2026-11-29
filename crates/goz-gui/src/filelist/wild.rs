@@ -104,7 +104,7 @@ impl NameFilter {
                     regex: regex::RegexBuilder::new(re)
                         .case_insensitive(true)
                         .build()
-                        .map_err(|e| format!("regex:{re} does not read: {e}"))?,
+                        .map_err(|e| crate::text::fmt("regex:{} does not read: {}", &[&re, &e]))?,
                     path: re.contains(r"\\"),
                 },
                 None => {

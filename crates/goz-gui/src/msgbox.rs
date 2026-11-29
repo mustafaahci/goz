@@ -213,6 +213,9 @@ struct MsgBox {
 /// style)` does, in goz-gui's theme; its answer (`IDOK`, `IDCANCEL`,
 /// `IDYES`, `IDNO`).
 pub fn show(owner: HWND, text: &str, title: &str, style: u32) -> i32 {
+    // The box's words in the interface's language (its text and title are
+    // measured below, so they are translated before that).
+    let (text, title) = (crate::text::tr(text), crate::text::tr(title));
     let Some(buttons) = buttons(style) else {
         return win::dlg::message_box(owner, text, title, style);
     };
@@ -247,7 +250,14 @@ pub fn show(owner: HWND, text: &str, title: &str, style: u32) -> i32 {
         if i == 0 {
             style |= WS_GROUP;
         }
-        t.control(Class::Button, label, id as u16, style, 0, (0, 0, 0, 0));
+        t.control(
+            Class::Button,
+            crate::text::tr(label),
+            id as u16,
+            style,
+            0,
+            (0, 0, 0, 0),
+        );
     }
     // Asked for by a command posted while goz-gui is in the background:
     // shown, but not brought to the front.
@@ -377,7 +387,7 @@ impl MsgBox {
             let mut lr = RECT::default();
             gdi::draw_str(
                 hdc,
-                &label.replace('&', ""),
+                &crate::text::tr(label).replace('&', ""),
                 &mut lr,
                 DT_CALCRECT | DT_NOPREFIX,
             );
@@ -452,7 +462,12 @@ impl MsgBox {
 
     /// Ctrl+C: the box as text on the clipboard.
     fn copy(&self, dlg: HWND) {
-        let labels: Vec<&str> = self.buttons.set.iter().map(|&(_, l)| l).collect();
+        let labels: Vec<&str> = self
+            .buttons
+            .set
+            .iter()
+            .map(|&(_, l)| crate::text::tr(l))
+            .collect();
         let text = String::from_utf16_lossy(&self.text[..self.text.len().saturating_sub(1)]);
         let all: Vec<u16> = copy_text(&self.title, &text, &labels)
             .encode_utf16()

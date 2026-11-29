@@ -247,7 +247,12 @@ pub fn write(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> io::Result<O
     let note = previous
         .filter(|b| !blank(b))
         .and_then(|b| put(&backup_path(path), b, true).err())
-        .map(|e| format!("{} could not be updated: {e}", name_of(&backup_path(path))));
+        .map(|e| {
+            crate::text::fmt(
+                "{} could not be updated: {}",
+                &[&name_of(&backup_path(path)), &e],
+            )
+        });
     let result = replace(&tmp, path);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -344,7 +349,7 @@ pub fn load_checked<T>(
     match parse(&bytes) {
         Ok(value) => {
             let damage = if blank(&bytes) {
-                Some("it is empty".to_owned())
+                Some(crate::text::tr("it is empty").to_owned())
             } else {
                 suspect(&bytes)
             };
@@ -369,14 +374,22 @@ fn recover<T>(
     let moved_to = match move_aside(path) {
         Ok(to) => to,
         // Not moved: leave it be and do not write over it.
-        Err(e) => return Loaded::Unreadable(format!("{why}, and it could not be moved: {e}")),
+        Err(e) => {
+            return Loaded::Unreadable(crate::text::fmt(
+                "{}, and it could not be moved: {}",
+                &[&why, &e],
+            ));
+        }
     };
     let backup = backup.map(|(value, bytes)| {
         // At once, so the file is never missing: another goz-gui, or the
         // next start, reads the backup's settings rather than none (and a
         // later write never takes an empty start for the whole file).
         if let Err(e) = put(path, &bytes, false) {
-            why.push_str(&format!("; its backup could not be put in its place: {e}"));
+            why.push_str(&crate::text::fmt(
+                "; its backup could not be put in its place: {}",
+                &[&e],
+            ));
         }
         value
     });

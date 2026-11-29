@@ -152,7 +152,10 @@ impl Page for Ui {
             Some(_) => Ok(()),
             None => Err(Invalid {
                 control: SCALE,
-                message: format!("Type a scale from {TYPED_MIN} to {TYPED_MAX} %."),
+                message: crate::text::fmt(
+                    "Type a scale from {} to {} %.",
+                    &[&TYPED_MIN, &TYPED_MAX],
+                ),
             }),
         }
     }

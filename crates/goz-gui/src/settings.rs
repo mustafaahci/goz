@@ -31,6 +31,7 @@ use crate::filter::Filter;
 use crate::menu;
 use crate::places::Places;
 use crate::store::ini::Ini;
+use crate::text::Lang;
 use crate::theme::ThemeMode;
 use crate::ui_options::UiOptions;
 use crate::view::View;
@@ -285,6 +286,9 @@ pub struct Settings {
     pub filter: Filter,
     pub sort: SortSpec,
     pub theme: ThemeMode,
+    /// `language`: the interface's language, as `crate::text::Lang` has it
+    /// (goz-gui's own key; `0` the system's).
+    pub language: Lang,
     pub on_top: OnTop,
     pub status_bar: bool,
     pub columns: Layout,
@@ -413,6 +417,7 @@ impl Default for Settings {
                 dir: SortDir::Asc,
             },
             theme: ThemeMode::UserDefault,
+            language: Lang::System,
             on_top: OnTop::Never,
             status_bar: true,
             columns: Layout::default(),
@@ -570,6 +575,7 @@ impl Settings {
                 .unwrap_or(d.filter),
             sort,
             theme: number(ini, "theme").and_then(theme_from).unwrap_or(d.theme),
+            language: number(ini, "language").map_or(d.language, Lang::from_number),
             on_top: number(ini, "ontop")
                 .and_then(OnTop::from_number)
                 .unwrap_or(d.on_top),
@@ -684,6 +690,7 @@ impl Settings {
         put("filters_visible", bit(self.filter_bar));
         put("zoom", self.zoom.to_string());
         put("theme", theme_number(self.theme).to_string());
+        put("language", self.language.number().to_string());
         put("search", self.search.clone());
         put(
             "filter",
@@ -895,6 +902,7 @@ mod tests {
                 dpi: Some(144),
             }),
             maximized: true,
+            language: crate::text::Lang::ZhCn,
             match_case: true,
             match_path: true,
             search: "a=b ; c".into(),

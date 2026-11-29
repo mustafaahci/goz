@@ -120,7 +120,7 @@ impl Parser<'_> {
             .iter()
             .filter(|&&b| b == b'\n')
             .count();
-        format!("it is not valid JSON ({what}, line {line})")
+        crate::text::fmt("it is not valid JSON ({}, line {})", &[&what, &line])
     }
 
     fn peek(&self) -> Option<u8> {

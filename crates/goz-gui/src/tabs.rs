@@ -41,7 +41,7 @@ pub const CLOSED_TABS: usize = menu::TAB_ENTRIES;
 /// A tab's title: its search on one line, or "New Tab" for none.
 pub fn title(search: &str) -> String {
     if search.trim().is_empty() {
-        "New Tab".to_owned()
+        crate::text::tr("New Tab").to_owned()
     } else {
         crate::bookmarks::one_line(search)
     }

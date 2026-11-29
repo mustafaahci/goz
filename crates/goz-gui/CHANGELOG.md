@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Simplified Chinese (`zh-CN`) for the interface, with Options → General → Language (the system's language, English, or Chinese) applied at once: menus, dialogs, the status bar, the panes and Help → Search Syntax. Terms follow Everything 1.5's Chinese; settings values and the files goz-gui keeps stay English.
+
 ### Changed
 
 - Every `unsafe` is now in `src/win`, a safe layer over the Win32 API, and the rest of the crate is `#![deny(unsafe_code)]`. Window, dialog and subclass procedures are Rust closures, control messages are typed, and handles, GDI objects, image lists and COM objects are owned. The rules and what the layer trusts are in [docs/WIN.md](docs/WIN.md).

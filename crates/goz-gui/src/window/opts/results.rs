@@ -118,8 +118,9 @@ impl Page for Results {
         if checked(page, LIVE) && interval(&text(page, LIVE_MS)).is_none() {
             return Err(Invalid {
                 control: LIVE_MS,
-                message: format!(
-                    "Enter a live update interval from {LIVE_UPDATE_MIN} to {LIVE_MAX} milliseconds."
+                message: crate::text::fmt(
+                    "Enter a live update interval from {} to {} milliseconds.",
+                    &[&LIVE_UPDATE_MIN, &LIVE_MAX],
                 ),
             });
         }

@@ -419,7 +419,7 @@ fn error_text(code: u32) -> String {
     let text = sys::error_message(code);
     let text = text.trim();
     if text.is_empty() {
-        format!("Error {code}.")
+        crate::text::fmt("Error {}.", &[&code])
     } else {
         text.to_owned()
     }

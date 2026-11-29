@@ -102,10 +102,10 @@ impl Found {
 
 /// Why a search gathering more than [`MANY_MAX`] candidates is refused.
 fn too_many() -> String {
-    format!(
+    crate::text::fmt(
         "The content search would read more than {} files: narrow it with a name, a folder or \
          an extension",
-        crate::format::grouped(MANY_MAX as u64)
+        &[&crate::format::grouped(MANY_MAX as u64)],
     )
 }
 
@@ -260,8 +260,9 @@ impl Run {
                 thread.tell(true);
             });
         if spawned.is_err() {
-            *run.failure.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Failure::Other("The content search could not start".into()));
+            *run.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(Failure::Other(
+                crate::text::tr("The content search could not start").into(),
+            ));
             run.state.store(FAILED, Ordering::Release);
         }
         run
@@ -319,24 +320,21 @@ impl Run {
         let total = self.total.load(Ordering::Relaxed);
         let skipped = self.unread.load(Ordering::Relaxed) + self.offline.load(Ordering::Relaxed);
         match self.state.load(Ordering::Acquire) {
-            RUNNING => Some(format!(
+            RUNNING => Some(crate::text::fmt(
                 "Searching content: {} of {} (Esc to cancel)",
-                g(seen),
-                g(total.max(seen))
+                &[&g(seen), &g(total.max(seen))],
             )),
-            STOPPED => Some(format!(
+            STOPPED => Some(crate::text::fmt(
                 "Content search cancelled after {} of {}",
-                g(seen),
-                g(total.max(seen))
+                &[&g(seen), &g(total.max(seen))],
             )),
-            DONE if skipped > 0 => Some(format!(
-                "{} {} not read",
-                g(skipped),
+            DONE if skipped > 0 => Some(crate::text::fmt(
                 if skipped == 1 {
-                    "file was"
+                    "{} file was not read"
                 } else {
-                    "files were"
-                }
+                    "{} files were not read"
+                },
+                &[&g(skipped)],
             )),
             _ => None,
         }
@@ -522,7 +520,9 @@ impl Run {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
-                .unwrap_or_else(|| Failure::Other("The content search failed".into()));
+                .unwrap_or_else(|| {
+                    Failure::Other(crate::text::tr("The content search failed").into())
+                });
             return Reply::Failed {
                 epoch,
                 block,

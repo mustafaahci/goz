@@ -48,6 +48,13 @@ pub fn title(id: usize) -> &'static str {
     TITLES.get(id).copied().unwrap_or("")
 }
 
+/// A list column's title as the interface shows it: the header, the header's
+/// menu and Organize Columns. `title` names the column in a session and an
+/// export, and stays English there.
+pub fn display_title(id: usize) -> &'static str {
+    crate::text::tr(title(id))
+}
+
 /// Whether column `id` shows a date (drawn and sorted as one).
 pub fn is_date(id: usize) -> bool {
     matches!(id, COL_DATE | COL_CREATED | COL_ACCESSED | COL_RECENT)

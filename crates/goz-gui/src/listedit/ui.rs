@@ -70,7 +70,6 @@ use windows_sys::Win32::UI::Controls::{
     NMLVDISPINFOW, NMLVKEYDOWN,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DELETE, VK_SHIFT};
-use windows_sys::Win32::UI::WindowsAndMessaging::WM_DROPFILES;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     HMENU, IDCANCEL, IDNO, IDOK, IDYES, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL,
     SIZE_MAXIMIZED, SIZE_RESTORED, SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_CLOSE,
@@ -78,11 +77,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NCACTIVATE, WM_NCPAINT, WM_NOTIFY, WM_SETTINGCHANGE, WM_SIZE, WS_EX_CLIENTEDGE,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_TABSTOP, WS_THICKFRAME,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{OBJID_MENU, WM_DROPFILES};
 
 use super::scan::{Job, Saving, Source};
 use super::{
-    COLUMNS, Column, EXPORT_DIALOG, Entry, Export, IMPORT_DIALOG, WM_EDITOR_CLOSED, WM_EDITOR_LOOK,
-    WM_EDITOR_OPEN, WM_FOUND, WM_SAVED, cmd, items_text,
+    COLUMNS, Column, EXPORT_DIALOG, Entry, Export, IMPORT_DIALOG, WM_EDITOR_CLOSED,
+    WM_EDITOR_LANGUAGE, WM_EDITOR_LOOK, WM_EDITOR_OPEN, WM_FOUND, WM_SAVED, cmd, items_text,
 };
 use crate::dialog::{self, Class, Look, Quiet, Template, common, list_custom_draw};
 use crate::filetools::ui::{item, set_state, units};
@@ -223,6 +223,13 @@ pub fn set_look(look: Look) {
             usize::from(look.dark),
             isize::from(look.follow_system),
         );
+    }
+}
+
+/// Refreshes the open editor on its UI thread after a language change.
+pub fn relanguage() {
+    if let Some(h) = open_window() {
+        win::post_app(h, WM_EDITOR_LANGUAGE, 0, 0);
     }
 }
 
@@ -403,7 +410,10 @@ fn menu_bar(menus: &[(&str, &[Item<'_>])]) -> HMENU {
     let bar = win::menu::create_bar();
     for &(title, items) in menus {
         let popup = menu::submenu(items);
-        win::menu::append(bar, &win::menu::NewItem::submenu(title, popup));
+        win::menu::append(
+            bar,
+            &win::menu::NewItem::submenu(crate::text::tr(title), popup),
+        );
     }
     bar
 }
@@ -432,30 +442,11 @@ impl Editor {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".to_owned())
+            .unwrap_or_else(|| crate::text::tr("Untitled").to_owned())
     }
 
-    fn init(&self, dlg: HWND) {
-        self.hwnd.store(dlg as usize, Ordering::Release);
-        let list = Editor::list(dlg);
-        let ex =
-            LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP | LVS_EX_HEADERDRAGDROP;
-        lv::set_extended_style(list, ex, ex);
-        let dpi = crate::custom::window_dpi(list) as i32;
-        for (i, &(column, title, width)) in COLUMNS.iter().enumerate() {
-            let col = LVCOLUMNW {
-                mask: LVCF_WIDTH | LVCF_FMT,
-                fmt: if column == Column::Size {
-                    LVCFMT_RIGHT
-                } else {
-                    LVCFMT_LEFT
-                },
-                cx: width * dpi / 96,
-                ..Default::default()
-            };
-            // The title goes in as the column's text (LVCF_TEXT).
-            lv::insert_column(list, i as i32, col, Some(title));
-        }
+    fn update_menus(&self, dlg: HWND) {
+        let old = win::menu::bar_info(dlg, OBJID_MENU, 0).map(|info| info.hMenu);
         let bar = menu_bar(&[
             (
                 "&File",
@@ -491,8 +482,38 @@ impl Editor {
                 ],
             ),
         ]);
-        // The dialog's menu bar; files may be dropped on it.
-        win::menu::set_for_window(dlg, bar);
+        if win::menu::set_for_window(dlg, bar) {
+            if let Some(old) = old {
+                win::menu::destroy(old);
+            }
+            win::menu::draw_bar(dlg);
+        } else {
+            win::menu::destroy(bar);
+        }
+    }
+
+    fn init(&self, dlg: HWND) {
+        self.hwnd.store(dlg as usize, Ordering::Release);
+        let list = Editor::list(dlg);
+        let ex =
+            LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP | LVS_EX_HEADERDRAGDROP;
+        lv::set_extended_style(list, ex, ex);
+        let dpi = crate::custom::window_dpi(list) as i32;
+        for (i, &(column, title, width)) in COLUMNS.iter().enumerate() {
+            let col = LVCOLUMNW {
+                mask: LVCF_WIDTH | LVCF_FMT,
+                fmt: if column == Column::Size {
+                    LVCFMT_RIGHT
+                } else {
+                    LVCFMT_LEFT
+                },
+                cx: width * dpi / 96,
+                ..Default::default()
+            };
+            // The title goes in as the column's text (LVCF_TEXT).
+            lv::insert_column(list, i as i32, col, Some(crate::text::tr(title)));
+        }
+        self.update_menus(dlg);
         win::dropfiles::accept(dlg, true);
         let dark = self.look.get().dark;
         dialog::theme_new(dlg, dark);
@@ -619,7 +640,10 @@ impl Editor {
 
     fn show_title(&self, dlg: HWND) {
         let star = if self.modified() { "*" } else { "" };
-        set_text(dlg, &format!("{}{star} - goz {TITLE}", self.name()));
+        set_text(
+            dlg,
+            &format!("{}{star} - goz {}", self.name(), crate::text::tr(TITLE)),
+        );
     }
 
     fn set_status(&self, dlg: HWND, text: &str) {
@@ -631,10 +655,9 @@ impl Editor {
         let n = self.entries.borrow().len();
         let selected = lv::selected_count(Editor::list(dlg));
         let text = if selected > 0 {
-            format!(
+            crate::text::fmt(
                 "{} ({} selected)",
-                items_text(n),
-                crate::format::grouped(selected as u64)
+                &[&items_text(n), &crate::format::grouped(selected as u64)],
             )
         } else {
             items_text(n)
@@ -755,9 +778,12 @@ impl Editor {
                 *self.job.borrow_mut() = Some(job);
                 *self.opening.borrow_mut() = opening;
                 self.doing.set(doing);
-                self.set_status(dlg, &format!("{}...", doing.verb()));
+                self.set_status(
+                    dlg,
+                    &crate::text::fmt("{}...", &[&crate::text::tr(doing.verb())]),
+                );
             }
-            Err(e) => self.say(dlg, &format!("Could not start: {e}")),
+            Err(e) => self.say(dlg, &crate::text::fmt("Could not start: {}", &[&e])),
         }
     }
 
@@ -815,10 +841,12 @@ impl Editor {
         if !found.done {
             self.set_status(
                 dlg,
-                &format!(
+                &crate::text::fmt(
                     "{}: {} (Esc stops)",
-                    doing.verb(),
-                    items_text(found.seen as usize)
+                    &[
+                        &crate::text::tr(doing.verb()),
+                        &items_text(found.seen as usize),
+                    ],
                 ),
             );
             return;
@@ -832,9 +860,9 @@ impl Editor {
             self.show_count(dlg);
             self.say(
                 dlg,
-                &format!(
-                    "The file list could not be imported:\n\n{}\n\n{why}",
-                    path.display()
+                &crate::text::fmt(
+                    "The file list could not be imported:\n\n{}\n\n{}",
+                    &[&path.display(), &why],
                 ),
             );
             return;
@@ -842,15 +870,18 @@ impl Editor {
         if doing == Doing::Reading {
             self.show_title(dlg);
             let n = found.seen.saturating_sub(found.unreadable);
-            let mut text = format!("Read extended information for {}", items_text(n as usize));
+            let mut text = crate::text::fmt(
+                "Read extended information for {}",
+                &[&items_text(n as usize)],
+            );
             if found.unreadable > 0 {
-                text.push_str(&format!(
+                text.push_str(&crate::text::fmt(
                     "; {} not there now",
-                    items_text(found.unreadable as usize)
+                    &[&items_text(found.unreadable as usize)],
                 ));
             }
             if found.stopped {
-                text.push_str(" (stopped)");
+                text.push_str(crate::text::tr(" (stopped)"));
             }
             self.set_status(dlg, &text);
             return;
@@ -862,9 +893,9 @@ impl Editor {
                     self.show_rows(dlg, false);
                     self.say(
                         dlg,
-                        &format!(
-                            "The file list could not be opened:\n\n{}\n\n{why}",
-                            path.display()
+                        &crate::text::fmt(
+                            "The file list could not be opened:\n\n{}\n\n{}",
+                            &[&path.display(), &why],
                         ),
                     );
                 }
@@ -883,29 +914,31 @@ impl Editor {
             // W7: a name not on the disk is listed by its name alone.
             self.set_status(
                 dlg,
-                &format!(
+                &crate::text::fmt(
                     "{}; {} not on the disk, listed without size or dates",
-                    items_text(self.entries.borrow().len()),
-                    items_text(found.unreadable as usize)
+                    &[
+                        &items_text(self.entries.borrow().len()),
+                        &items_text(found.unreadable as usize),
+                    ],
                 ),
             );
         } else if found.unreadable > 0 {
             let n = crate::format::grouped(found.unreadable);
             let n = if found.unreadable == 1 {
-                "1 item or folder".to_owned()
+                crate::text::tr("1 item or folder").to_owned()
             } else {
-                format!("{n} items or folders")
+                crate::text::fmt("{} items or folders", &[&n])
             };
             self.set_status(
                 dlg,
-                &format!(
-                    "{}; {n} could not be read",
-                    items_text(self.entries.borrow().len())
+                &crate::text::fmt(
+                    "{}; {} could not be read",
+                    &[&items_text(self.entries.borrow().len()), &n],
                 ),
             );
         } else if found.stopped {
             let n = self.entries.borrow().len();
-            self.set_status(dlg, &format!("Stopped: {}", items_text(n)));
+            self.set_status(dlg, &crate::text::fmt("Stopped: {}", &[&items_text(n)]));
         }
     }
 
@@ -948,7 +981,7 @@ impl Editor {
         } else {
             msgbox::show(
                 dlg,
-                &format!("Save changes to {}?", self.name()),
+                &crate::text::fmt("Save changes to {}?", &[&self.name()]),
                 TITLE,
                 MB_YESNOCANCEL | MB_ICONQUESTION,
             )
@@ -1034,9 +1067,12 @@ impl Editor {
         match Saving::start(entries, path, self.changes.get(), dlg as usize, WM_SAVED) {
             Ok(s) => {
                 *self.saving.borrow_mut() = Some(s);
-                self.set_status(dlg, "Saving...");
+                self.set_status(dlg, crate::text::tr("Saving..."));
             }
-            Err(e) => self.say(dlg, &format!("The file list could not be saved: {e}")),
+            Err(e) => self.say(
+                dlg,
+                &crate::text::fmt("The file list could not be saved: {}", &[&e]),
+            ),
         }
     }
 
@@ -1055,13 +1091,16 @@ impl Editor {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    self.set_status(dlg, &format!("Exported {} to {name}", items_text(s.rows)));
+                    self.set_status(
+                        dlg,
+                        &crate::text::fmt("Exported {} to {}", &[&items_text(s.rows), &name]),
+                    );
                 }
                 Err(why) => self.say(
                     dlg,
-                    &format!(
-                        "The file list could not be exported:\n\n{}\n\n{why}",
-                        s.path.display()
+                    &crate::text::fmt(
+                        "The file list could not be exported:\n\n{}\n\n{}",
+                        &[&s.path.display(), &why],
                     ),
                 ),
             }
@@ -1078,7 +1117,10 @@ impl Editor {
                 self.saved.set(s.generation);
                 self.show_title(dlg);
                 let name = self.name();
-                self.set_status(dlg, &format!("Saved {} to {name}", items_text(s.rows)));
+                self.set_status(
+                    dlg,
+                    &crate::text::fmt("Saved {} to {}", &[&items_text(s.rows), &name]),
+                );
                 match after {
                     Some(After::New) => self.new_list(dlg),
                     Some(After::Open) => self.open_list(dlg),
@@ -1091,9 +1133,9 @@ impl Editor {
                 self.show_count(dlg);
                 self.say(
                     dlg,
-                    &format!(
-                        "The file list could not be saved:\n\n{}\n\n{why}",
-                        s.path.display()
+                    &crate::text::fmt(
+                        "The file list could not be saved:\n\n{}\n\n{}",
+                        &[&s.path.display(), &why],
                     ),
                 );
             }
@@ -1231,7 +1273,7 @@ impl Editor {
             beep();
             self.set_status(
                 dlg,
-                "Nothing to paste: the clipboard holds no files or names",
+                crate::text::tr("Nothing to paste: the clipboard holds no files or names"),
             );
             return;
         }
@@ -1284,7 +1326,7 @@ impl Editor {
         let n = self.entries.borrow().len();
         self.set_status(
             dlg,
-            &format!("{}; {} removed", items_text(n), items_text(gone)),
+            &crate::text::fmt("{}; {} removed", &[&items_text(n), &items_text(gone)]),
         );
     }
 
@@ -1371,9 +1413,12 @@ impl Editor {
         match Saving::export(entries, path, format, dlg as usize, WM_SAVED) {
             Ok(s) => {
                 *self.saving.borrow_mut() = Some(s);
-                self.set_status(dlg, "Exporting...");
+                self.set_status(dlg, crate::text::tr("Exporting..."));
             }
-            Err(e) => self.say(dlg, &format!("The file list could not be exported: {e}")),
+            Err(e) => self.say(
+                dlg,
+                &crate::text::fmt("The file list could not be exported: {}", &[&e]),
+            ),
         }
     }
 
@@ -1389,7 +1434,10 @@ impl Editor {
         let roots = super::roots(&self.entries.borrow());
         if roots.is_empty() {
             beep();
-            self.set_status(dlg, "Nothing to update: the list holds no folder");
+            self.set_status(
+                dlg,
+                crate::text::tr("Nothing to update: the list holds no folder"),
+            );
             return;
         }
         let paths: Vec<String> = roots.iter().map(|(p, _)| p.clone()).collect();
@@ -1596,7 +1644,7 @@ pub(crate) fn pick_files(owner: HWND) -> Vec<String> {
     };
     let files = FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
     dialog.set_options(options | files.0);
-    dialog.set_title("Add Files");
+    dialog.set_title(crate::text::tr("Add Files"));
     if !dialog.show(owner) {
         return out;
     }
@@ -1692,6 +1740,17 @@ fn dialog_proc(s: &Editor, m: &Msg) -> isize {
         }
         WM_EDITOR_OPEN => {
             s.open_pending(dlg);
+            1
+        }
+        WM_EDITOR_LANGUAGE => {
+            s.update_menus(dlg);
+            for (i, &(_, title, _)) in COLUMNS.iter().enumerate() {
+                lv::set_column_text(Editor::list(dlg), i as i32, crate::text::tr(title));
+            }
+            s.show_title(dlg);
+            if !s.busy() && s.saving.borrow().is_none() {
+                s.show_count(dlg);
+            }
             1
         }
         WM_EDITOR_LOOK => {

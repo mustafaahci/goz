@@ -183,7 +183,7 @@ impl Organize {
         let list = dlg::item(dlg, LIST);
         listbox::reset(list);
         for &id in &self.order.borrow().shown {
-            listbox::add(list, crate::columns::title(id));
+            listbox::add(list, crate::columns::display_title(id));
         }
         if let Some(at) = select {
             listbox::set_cur_sel(list, at as i32);

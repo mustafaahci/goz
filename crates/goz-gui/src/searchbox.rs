@@ -636,10 +636,10 @@ pub fn theme_tooltip(app: &App, dark: bool) {
 pub fn tooltip_text(app: &App, info: &mut View<'_, NMTTDISPINFOW>) {
     let empty = win::text_len(app.edit) == 0;
     let text = match info.hdr.idFrom {
-        1 if !empty => "Clear",
-        2 => "Search History",
-        3 => "Go back one search",
-        4 => "Go forward one search",
+        1 if !empty => crate::text::tr("Clear"),
+        2 => crate::text::tr("Search History"),
+        3 => crate::text::tr("Go back one search"),
+        4 => crate::text::tr("Go forward one search"),
         _ => "",
     };
     // Into the notification's own buffer, which the tooltip shows.

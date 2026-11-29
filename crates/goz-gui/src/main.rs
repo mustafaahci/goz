@@ -72,6 +72,7 @@ mod store;
 mod strip;
 mod syntax;
 mod testpane;
+mod text;
 mod theme;
 mod thumbs;
 mod tray;

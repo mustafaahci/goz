@@ -83,8 +83,12 @@ const VIEWS: [(HomeView, &str); 5] = [
 /// The filters, after "(Use last value)": the built-in ones, then the
 /// user's, as the Search menu and the filter bar list them.
 fn filters() -> Vec<(Option<Filter>, &'static str)> {
-    let mut out = vec![(None, LAST)];
-    out.extend(Filter::all().into_iter().map(|f| (Some(f), f.title())));
+    let mut out = vec![(None, crate::text::tr(LAST))];
+    out.extend(
+        Filter::all()
+            .into_iter()
+            .map(|f| (Some(f), f.display_title())),
+    );
     out
 }
 
@@ -273,7 +277,11 @@ impl Page for Home {
         fill_combo(page, MATCH_PATH, &MATCH, HomeOption::Last);
         fill_combo(page, SEARCH, &SEARCHES, false);
         let filters = filters();
-        fill_combo(page, FILTER, &filters, None);
+        let list = crate::options::item(page, FILTER);
+        crate::win::combo::reset(list);
+        for (_, label) in &filters {
+            crate::win::combo::add(list, label);
+        }
         fill_combo(page, SORT, &sorts(), None);
         fill_combo(page, SORT_DIR, &DIRS, SortDir::Asc);
         fill_combo(page, VIEW, &VIEWS, HomeView::Last);

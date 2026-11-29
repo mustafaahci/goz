@@ -58,6 +58,29 @@ pub(super) fn report_result(hwnd: usize, result: Result<Option<String>, String>)
     }
 }
 
+/// Puts the interface in the language the settings name before anything
+/// is said: what a start shows before [`Prefs::load`] (an error in its
+/// command line) is in the user's language too. The command line never
+/// moves the data folder (`GOZ_GUI_DATA_DIR`, a portable `goz-gui.ini` or
+/// AppData decide it), so the file is the one `Prefs::load` reads. It is
+/// only read here, with no lock and no recovery: a second start that hands
+/// its command line over leaves the file to the goz-gui running.
+pub(super) fn set_start_language() {
+    let bytes = location::data_file(SETTINGS_FILE).and_then(|path| std::fs::read(path).ok());
+    crate::text::set(start_language(bytes.as_deref()));
+}
+
+/// The language the settings file's `bytes` name, as [`Settings`] reads
+/// it: the system's when there is no file or it cannot be read (the full
+/// read, which may recover the file from its backup, sets it again).
+fn start_language(bytes: Option<&[u8]>) -> crate::text::Lang {
+    bytes
+        .and_then(|b| Ini::parse(b).ok())
+        .map_or(crate::text::Lang::System, |ini| {
+            Settings::from_ini(&ini).language
+        })
+}
+
 pub(super) struct Prefs {
     /// The settings as read: the ones the window does not change, and the
     /// fixed Home values.
@@ -80,7 +103,7 @@ impl Prefs {
     /// Reads the settings file (before the window exists: it is small).
     pub fn load() -> Prefs {
         let path = location::data_file(SETTINGS_FILE);
-        let mut note = None;
+        let mut recovery = None;
         let ini = match &path {
             None => Ini::default(),
             Some(path) => {
@@ -101,27 +124,28 @@ impl Prefs {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        note = Some(if backup.is_some() {
-                            format!(
-                                "The settings file could not be read ({why}); it was kept as \
-                                 {name} and its backup was used"
-                            )
+                        let message = if backup.is_some() {
+                            "The settings file could not be read ({}); it was kept as {} and its backup was used"
                         } else {
-                            format!(
-                                "The settings file could not be read ({why}); it was kept as \
-                                 {name} and the defaults were used"
-                            )
-                        });
+                            "The settings file could not be read ({}); it was kept as {} and the defaults were used"
+                        };
+                        recovery = Some((message, why, Some(name)));
                         backup.unwrap_or_default()
                     }
                     Loaded::Unreadable(why) => {
-                        note = Some(format!("The settings file could not be read: {why}"));
+                        recovery = Some(("The settings file could not be read: {}", why, None));
                         Ini::default()
                     }
                 }
             }
         };
         let base = Settings::from_ini(&ini);
+        // A recovered backup can supply the language for its own notification.
+        crate::text::set(base.language);
+        let note = recovery.map(|(template, why, name)| match name {
+            Some(name) => crate::text::fmt(template, &[&why, &name]),
+            None => crate::text::fmt(template, &[&why]),
+        });
         // What the file holds, as written: a value read differently (a
         // width of 0 read as the default, a number out of range) differs
         // from the window's, so the next write puts the corrected one back.
@@ -405,5 +429,44 @@ mod tests {
         assert_eq!(retry_delay(10_000, Some(ms(1600))), 20_000);
         assert_eq!(retry_delay(40_000, Some(ms(5))), 60_000);
         assert_eq!(retry_delay(60_000, Some(ms(5))), 60_000);
+    }
+
+    #[test]
+    fn a_start_speaks_the_language_the_settings_name() {
+        use crate::text::Lang;
+        let lang = |text: &str| start_language(Some(text.as_bytes()));
+        assert_eq!(
+            lang(
+                "language=2052
+"
+            ),
+            Lang::ZhCn
+        );
+        assert_eq!(
+            lang(
+                "theme=2
+language=1033
+"
+            ),
+            Lang::En
+        );
+        assert_eq!(
+            lang(
+                "language=0
+"
+            ),
+            Lang::System
+        );
+        // No language saved, or no settings file: the system's.
+        assert_eq!(
+            lang(
+                "theme=2
+"
+            ),
+            Lang::System
+        );
+        assert_eq!(start_language(None), Lang::System);
+        // A file cut short (NULs) is left to the full read to recover.
+        assert_eq!(lang("language=2052  "), Lang::System);
     }
 }

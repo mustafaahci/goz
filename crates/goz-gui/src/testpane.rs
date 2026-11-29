@@ -114,7 +114,7 @@ impl PaneContent for TestPane {
     fn paint(&self, app: &App, hdc: HDC, rc: &RECT) {
         let pal = app.pal.get();
         fill(hdc, rc, pal.bg);
-        centred(app, hdc, rc, self.id.title(), pal.dim);
+        centred(app, hdc, rc, crate::text::tr(self.id.title()), pal.dim);
         let pane = app.pane_hwnd(self.id);
         if pane.is_some_and(|p| win::focus() == p) {
             let inner = RECT {

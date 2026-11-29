@@ -136,6 +136,23 @@ impl FindBar {
         }
     }
 
+    /// The interface's language changed: the check boxes' labels and the
+    /// box's cue are made again (the row is laid out again after).
+    pub(super) fn relanguage(&self, _app: &App) {
+        for (hwnd, label) in [
+            (self.highlight.get(), "Highlight &All"),
+            (self.case.get(), "Match &Case"),
+        ] {
+            if !hwnd.is_null() {
+                win::set_text(hwnd, crate::text::tr(label));
+            }
+        }
+        let edit = self.edit.get();
+        if !edit.is_null() {
+            edit::set_cue_banner(edit, crate::text::tr("Find in results"), true);
+        }
+    }
+
     pub(super) fn visible(&self) -> bool {
         self.visible.get()
     }
@@ -184,17 +201,17 @@ impl FindBar {
             .set(make("EDIT", "", ES_AUTOHSCROLL as u32, ID_EDIT));
         self.highlight.set(make(
             "BUTTON",
-            "Highlight &All",
+            crate::text::tr("Highlight &All"),
             BS_AUTOCHECKBOX as u32,
             ID_HIGHLIGHT,
         ));
         self.case.set(make(
             "BUTTON",
-            "Match &Case",
+            crate::text::tr("Match &Case"),
             BS_AUTOCHECKBOX as u32,
             ID_CASE,
         ));
-        edit::set_cue_banner(self.edit.get(), "Find in results", true);
+        edit::set_cue_banner(self.edit.get(), crate::text::tr("Find in results"), true);
         for (hwnd, on) in [
             (self.highlight.get(), highlight_all),
             (self.case.get(), match_case),
@@ -406,6 +423,10 @@ fn arrange(left: i32, limit: i32, z: &Sizes, checks: [Option<i32>; 2]) -> Arrang
 }
 
 impl Strip for FindBar {
+    fn relanguage(&self, app: &App) {
+        self.relanguage(app);
+    }
+
     fn height(&self, app: &App) -> i32 {
         if !self.visible.get() {
             return 0;
@@ -1086,7 +1107,7 @@ impl App {
             });
         if spawned.is_err() {
             self.cancel_find();
-            self.show_note("The find could not be started".to_owned());
+            self.show_note(crate::text::tr("The find could not be started").to_owned());
         }
     }
 
@@ -1112,7 +1133,7 @@ impl App {
             Reply::Progress { done, of } => {
                 let pct = (done.saturating_mul(100) / of.max(1)).min(99);
                 self.find_bar()
-                    .set_progress(self, Some(format!("Searching... {pct}%")));
+                    .set_progress(self, Some(crate::text::fmt("Searching... {}%", &[&pct])));
             }
             Reply::Found {
                 index,
@@ -1194,11 +1215,11 @@ impl App {
     fn wrap_note(&self, wrapped: bool, forward: bool) {
         if wrapped {
             self.show_note(
-                if forward {
+                crate::text::tr(if forward {
                     find::WRAPPED_TO_TOP
                 } else {
                     find::WRAPPED_TO_BOTTOM
-                }
+                })
                 .to_owned(),
             );
         }
@@ -1395,10 +1416,12 @@ fn scan(stop: &Stop, job: &Job, progress: &dyn Fn(u64, u64)) -> Option<Reply> {
                 Streamed::Failed(f) => {
                     let why = match f {
                         client::Failure::NotRunning => client::not_running_text(),
-                        client::Failure::Untrusted => "gozd could not be verified.".into(),
+                        client::Failure::Untrusted => {
+                            crate::text::tr("gozd could not be verified.").into()
+                        }
                         client::Failure::Refused(m) | client::Failure::Other(m) => m,
                     };
-                    return Some(Reply::Failed(format!("Find: {why}")));
+                    return Some(Reply::Failed(crate::text::fmt("Find: {}", &[&why])));
                 }
                 Streamed::Done(_) => {}
             }

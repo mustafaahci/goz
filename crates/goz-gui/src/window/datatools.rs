@@ -318,9 +318,9 @@ impl App {
         }
         self.invalidate_status();
         opened.map(Some).map_err(|e| {
-            format!(
-                "open-filelist: cannot open the file list {}: {e}",
-                full.display()
+            crate::text::fmt(
+                "open-filelist: cannot open the file list {}: {}",
+                &[&full.display(), &e],
             )
         })
     }
@@ -338,7 +338,7 @@ impl App {
     /// places (File's are put in as it opens, Edit's by the file tools).
     pub(super) fn data_tools_start(&self) {
         menu::add_items_before(
-            self.menus.tools,
+            self.menus.get().tools,
             menu::OPTIONS,
             // Everything's access key, S, is Start goz Service's here. W5:
             // the File List Editor first, in Everything's place.
@@ -354,7 +354,7 @@ impl App {
             ],
         );
         menu::add_items(
-            self.menus.help,
+            self.menus.get().help,
             Some(menu::SEARCH_SYNTAX),
             &[
                 Item::Sep,
@@ -479,9 +479,9 @@ impl App {
             Err(e) if ask => {
                 msgbox::show(
                     self.hwnd,
-                    &format!(
-                        "The file list could not be opened:\n\n{}\n\n{e}",
-                        full.display()
+                    &crate::text::fmt(
+                        "The file list could not be opened:\n\n{}\n\n{}",
+                        &[&full.display(), &e],
                     ),
                     "Open File List",
                     MB_OK | MB_ICONWARNING,
@@ -489,9 +489,9 @@ impl App {
                 None
             }
             Err(e) => {
-                self.show_note(format!(
-                    "The file list {} could not be opened: {e}",
-                    full.display()
+                self.show_note(crate::text::fmt(
+                    "The file list {} could not be opened: {}",
+                    &[&full.display(), &e],
                 ));
                 None
             }
@@ -581,7 +581,9 @@ impl App {
         match efu_drop(paths, is_dir) {
             Some(list) => {
                 if paths.len() > 1 {
-                    self.show_note("Only the first file list dropped was opened".into());
+                    self.show_note(
+                        crate::text::tr("Only the first file list dropped was opened").into(),
+                    );
                 }
                 self.open_file_list(&list);
                 true
@@ -601,7 +603,7 @@ impl App {
     /// A menu is about to open: File gets Open File List..., Recent File
     /// Lists > and Close File List after New Window, as Everything's.
     pub(super) fn data_tools_menu_popup(&self, popup: HMENU) {
-        if popup != self.menus.file {
+        if popup != self.menus.get().file {
             return;
         }
         let s = self.prefs.borrow().base.file_lists.clone();
@@ -621,7 +623,7 @@ impl App {
             let mut items: Vec<Item<'_>> = labels
                 .iter()
                 .enumerate()
-                .map(|(i, l)| Item::Cmd(cmd::RECENT_FIRST + i as u16, l))
+                .map(|(i, l)| Item::RawCmd(cmd::RECENT_FIRST + i as u16, l))
                 .collect();
             items.push(Item::Sep);
             items.push(Item::Cmd(
@@ -797,12 +799,14 @@ impl App {
     /// rows it left out.
     fn say_how_read(&self, list: &FileList) {
         if let Some(why) = list.error() {
-            self.show_note(format!("{} could not be read whole: {why}", list.name()));
+            self.show_note(crate::text::fmt(
+                "{} could not be read whole: {}",
+                &[&list.name(), &why],
+            ));
         } else if list.skipped() > 0 {
-            self.show_note(format!(
+            self.show_note(crate::text::fmt(
                 "{}: {} rows without a path were left out",
-                list.name(),
-                crate::format::grouped(list.skipped())
+                &[&list.name(), &crate::format::grouped(list.skipped())],
             ));
         }
     }
@@ -820,12 +824,19 @@ impl App {
                 .collect()
         };
         let file_list = self.filelist().map(|l| {
-            let state = if l.loaded() { "" } else { ", still being read" };
-            format!(
-                "{}, {} rows{state}",
-                l.path().display(),
-                crate::format::grouped(l.rows() as u64)
-            )
+            let state = if l.loaded() {
+                ""
+            } else {
+                crate::text::tr(", still being read")
+            };
+            let rows = crate::text::fmt(
+                "{}, {} rows",
+                &[
+                    &l.path().display(),
+                    &crate::format::grouped(l.rows() as u64),
+                ],
+            );
+            rows + state
         });
         let look = self.dialog_look();
         let facts = Facts {
@@ -913,10 +924,9 @@ impl App {
     fn export_settings(&self, data: &Path, folder: &Path, test: bool) {
         let there = settings_io::present_in(folder);
         if !there.is_empty() {
-            let ask = format!(
+            let ask = crate::text::fmt(
                 "{} already holds goz-gui's files ({}).\n\nReplace them?",
-                folder.display(),
-                there.join(", ")
+                &[&folder.display(), &there.join(", ")],
             );
             if !self.confirm(&ask, "Export Settings", test) {
                 return;
@@ -927,18 +937,16 @@ impl App {
         self.writer.flush(crate::store::file::WRITE_WAIT);
         let (text, icon) = match settings_io::export(data, folder) {
             Ok(names) => (
-                format!(
+                crate::text::fmt(
                     "{} files were exported to {}:\n\n{}",
-                    names.len(),
-                    folder.display(),
-                    names.join("\n")
+                    &[&names.len(), &folder.display(), &names.join("\n")],
                 ),
                 MB_ICONINFORMATION,
             ),
             Err(e) => (
-                format!(
-                    "The settings could not be exported to {}:\n\n{e}",
-                    folder.display()
+                crate::text::fmt(
+                    "The settings could not be exported to {}:\n\n{}",
+                    &[&folder.display(), &e],
                 ),
                 MB_ICONWARNING,
             ),
@@ -956,18 +964,16 @@ impl App {
             if !test {
                 msgbox::show(
                     self.hwnd,
-                    &format!("{} holds none of goz-gui's files.", folder.display()),
+                    &crate::text::fmt("{} holds none of goz-gui's files.", &[&folder.display()]),
                     "Import Settings",
                     MB_OK | MB_ICONWARNING,
                 );
             }
             return;
         }
-        let ask = format!(
-            "Import {} from {}?\n\nThe files they replace are kept beside them \
-             (goz-gui.before-import.ini, ...), and goz-gui restarts to use them.",
-            there.join(", "),
-            folder.display()
+        let ask = crate::text::fmt(
+            "Import {} from {}?\n\nThe files they replace are kept beside them (goz-gui.before-import.ini, ...), and goz-gui restarts to use them.",
+            &[&there.join(", "), &folder.display()],
         );
         if !self.confirm(&ask, "Import Settings", test) {
             return;
@@ -1012,7 +1018,7 @@ impl App {
             return;
         }
         *self.data_tools.replacing.borrow_mut() = Some(replace);
-        self.show_note("Waiting for the other goz-gui windows to close...".into());
+        self.show_note(crate::text::tr("Waiting for the other goz-gui windows to close...").into());
         let hwnd = self.hwnd as usize;
         let wait = move || {
             let end = std::time::Instant::now()
@@ -1031,7 +1037,10 @@ impl App {
         {
             // No thread (the processes are not waited for): replace
             // now.
-            self.show_note(format!("Could not wait for the other windows: {e}"));
+            self.show_note(crate::text::fmt(
+                "Could not wait for the other windows: {}",
+                &[&e],
+            ));
             let replace = self.data_tools.replacing.take();
             if let Some(replace) = replace {
                 self.replace_settings(replace);
@@ -1049,7 +1058,7 @@ impl App {
                     // same, from what the folder holds now.
                     msgbox::show(
                         self.hwnd,
-                        &format!("The settings could not all be imported:\n\n{e}"),
+                        &crate::text::fmt("The settings could not all be imported:\n\n{}", &[&e]),
                         "Import Settings",
                         MB_OK | MB_ICONWARNING,
                     );
@@ -1059,7 +1068,7 @@ impl App {
                 if let Err(e) = settings_io::reset(&data) {
                     msgbox::show(
                         self.hwnd,
-                        &format!("The settings could not be reset:\n\n{e}"),
+                        &crate::text::fmt("The settings could not be reset:\n\n{}", &[&e]),
                         "Reset Settings",
                         MB_OK | MB_ICONWARNING,
                     );

@@ -103,7 +103,7 @@ impl Page for History {
             if checked(page, history) && checked(page, limit) && !days_ok(&text(page, days)) {
                 return Err(Invalid {
                     control: days,
-                    message: format!("Enter a number of days from 1 to {MAX_DAYS}."),
+                    message: crate::text::fmt("Enter a number of days from 1 to {}.", &[&MAX_DAYS]),
                 });
             }
         }

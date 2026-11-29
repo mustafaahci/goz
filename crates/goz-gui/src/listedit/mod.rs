@@ -78,13 +78,15 @@ pub const WM_EDITOR_OPEN: u32 = WM_APP + 361;
 /// The editor's: View > Theme changed (wParam 1 dark, lParam 1 following
 /// the system).
 pub const WM_EDITOR_LOOK: u32 = WM_APP + 362;
+/// The interface language changed while the editor was open.
+pub const WM_EDITOR_LANGUAGE: u32 = WM_APP + 363;
 /// One past wave 6's messages.
 pub const W6_MSG_END: u32 = WM_APP + 370;
 
 // Past the main window's ranges (G2's end at WM_APP + 320); the editor's
 // window has no timers.
 const _: () = assert!(MSG_FIRST >= WM_APP + 320 && WM_SAVED < MSG_END);
-const _: () = assert!(MSG_END <= WM_EDITOR_CLOSED && WM_EDITOR_LOOK < W6_MSG_END);
+const _: () = assert!(MSG_END <= WM_EDITOR_CLOSED && WM_EDITOR_LANGUAGE < W6_MSG_END);
 
 const BACKSLASH: char = '\\';
 /// `FILE_ATTRIBUTE_DIRECTORY`.
@@ -645,11 +647,13 @@ pub fn pasted_names(text: &str) -> Vec<String> {
 
 /// How many items, as the status bar says it.
 pub fn items_text(n: usize) -> String {
-    if n == 1 {
-        "1 item".to_owned()
-    } else {
-        format!("{} items", crate::format::grouped(n as u64))
-    }
+    crate::text::fmt(
+        "{} {}",
+        &[
+            &crate::format::grouped(n as u64),
+            &crate::text::tr(if n == 1 { "item" } else { "items" }),
+        ],
+    )
 }
 
 #[cfg(test)]

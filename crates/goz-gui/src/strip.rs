@@ -91,6 +91,10 @@ pub trait Strip: Any {
     /// The window's DPI changed; a layout follows.
     fn dpi(&self, _app: &App, _dpi: u32) {}
 
+    /// The interface's language changed: the text the strip made once (its
+    /// controls' labels) is made again. Painted text follows its paint.
+    fn relanguage(&self, _app: &App) {}
+
     /// The strip as `Any`, so its feature can reach it again
     /// (`App::strip(slot)` then `as_any().downcast_ref::<T>()`).
     #[allow(

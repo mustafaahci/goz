@@ -152,7 +152,10 @@ impl App {
         // The taskbar's jump list shows the bookmarks.
         self.jump_list_later();
         let Some(path) = file.path().map(ToOwned::to_owned) else {
-            self.show_note("The bookmarks cannot be saved: goz-gui has no data folder".to_owned());
+            self.show_note(
+                crate::text::tr("The bookmarks cannot be saved: goz-gui has no data folder")
+                    .to_owned(),
+            );
             return;
         };
         let hwnd = self.hwnd as usize;
@@ -307,7 +310,7 @@ impl Host for App {
         let wide: Vec<u16> = text.encode_utf16().collect();
         let ok = clipboard::put_text(self.hwnd, &wide);
         if !ok {
-            self.show_note(clipboard::BUSY.into());
+            self.show_note(crate::text::tr(clipboard::BUSY).into());
             sys::beep(MB_ICONWARNING);
         }
         ok

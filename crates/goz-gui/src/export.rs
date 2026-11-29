@@ -241,7 +241,12 @@ fn run(
     let tmp = file::tmp_path(&job.path);
     let out = match File::create(&tmp) {
         Ok(f) => f,
-        Err(e) => return Ended::Failed(format!("{} cannot be written: {e}", job.path.display())),
+        Err(e) => {
+            return Ended::Failed(crate::text::fmt(
+                "{} cannot be written: {}",
+                &[&job.path.display(), &e],
+            ));
+        }
     };
     let mut out = BufWriter::with_capacity(1 << 20, out);
     let mut head = String::new();
@@ -272,7 +277,10 @@ fn run(
         Streamed::Stopped
     };
     let ended = match (head_failed, streamed) {
-        (Some(e), _) => Ended::Failed(format!("{} could not be written: {e}", job.path.display())),
+        (Some(e), _) => Ended::Failed(crate::text::fmt(
+            "{} could not be written: {}",
+            &[&job.path.display(), &e],
+        )),
         (None, Streamed::Done(n)) => {
             // On the disk before the rename makes it the file.
             let wrote = out
@@ -284,14 +292,17 @@ fn run(
                 Ok(()) => Ended::Written(n, job.path.clone()),
                 Err(e) => {
                     let _ = fs::remove_file(&tmp);
-                    Ended::Failed(format!("{} could not be written: {e}", job.path.display()))
+                    Ended::Failed(crate::text::fmt(
+                        "{} could not be written: {}",
+                        &[&job.path.display(), &e],
+                    ))
                 }
             };
         }
         (None, Streamed::Stopped) => Ended::Stopped,
         (None, Streamed::Failed(f)) => Ended::Failed(match f {
-            Failure::NotRunning => "gozd is not running".into(),
-            Failure::Untrusted => "gozd could not be verified".into(),
+            Failure::NotRunning => crate::text::tr("gozd is not running").into(),
+            Failure::Untrusted => crate::text::tr("gozd could not be verified").into(),
             Failure::Refused(m) | Failure::Other(m) => m,
         }),
     };

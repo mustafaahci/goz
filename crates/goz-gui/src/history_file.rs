@@ -48,9 +48,9 @@ pub struct Table {
 /// The text of a file's bytes, or why they are not a search history's.
 fn text_of(bytes: &[u8]) -> Result<&str, String> {
     if bytes.contains(&0) {
-        return Err("it holds NUL characters".into());
+        return Err(crate::text::tr("it holds NUL characters").into());
     }
-    std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_owned())
+    std::str::from_utf8(bytes).map_err(|_| crate::text::tr("it is not UTF-8 text").to_owned())
 }
 
 /// Reads the search history file. Its columns may come in any order and
@@ -123,7 +123,7 @@ fn table(records: Vec<Vec<Field>>) -> Result<Table, String> {
         })
         .collect();
     if !seen[0] {
-        return Err("it has no Search column".into());
+        return Err(crate::text::tr("it has no Search column").into());
     }
     let mut entries = Vec::with_capacity(records.len());
     let mut extras: HashMap<String, Vec<Field>> = HashMap::new();
@@ -192,9 +192,9 @@ fn recovered_note(moved_to: &Path, why: &str, from_backup: bool, salvaged: bool)
         (false, true) => "the searches still readable in it were kept",
         (false, false) => "the search history starts empty",
     };
-    format!(
-        "The search history could not be read ({why}); it was kept as {} and {then}",
-        name_of(moved_to)
+    crate::text::fmt(
+        "The search history could not be read ({}); it was kept as {} and {}",
+        &[&why, &name_of(moved_to), &crate::text::tr(then)],
     )
 }
 
@@ -272,7 +272,10 @@ pub fn load(path: &Path, keep: Keep, now: u64) -> (Vec<Searched>, Option<String>
         // It is left alone; writes refuse to go over it.
         Err(why) => (
             Vec::new(),
-            Some(format!("The search history could not be read: {why}")),
+            Some(crate::text::fmt(
+                "The search history could not be read: {}",
+                &[&why],
+            )),
         ),
     };
     history::prune(&mut entries, keep, now);
@@ -367,9 +370,9 @@ impl HistoryFile {
         // Not written over another goz-gui's write: tried again later.
         let _lock = file::Lock::for_write(path, file::WRITE_WAIT)?;
         let mut theirs = read(path).map_err(|why| {
-            format!(
-                "{} could not be read, so goz-gui does not write over it: {why}",
-                path.display()
+            crate::text::fmt(
+                "{} could not be read, so goz-gui does not write over it: {}",
+                &[&path.display(), &why],
             )
         })?;
         let mut entries = core::mem::take(&mut theirs.table.entries);
@@ -382,9 +385,9 @@ impl HistoryFile {
             let text = to_csv(&entries, &theirs.table);
             let previous = theirs.previous.as_deref().filter(|_| self.backup);
             let kept = file::write(path, text.as_bytes(), previous).map_err(|e| {
-                format!(
-                    "The search history could not be saved to {}: {e}",
-                    path.display()
+                crate::text::fmt(
+                    "The search history could not be saved to {}: {}",
+                    &[&path.display(), &e],
                 )
             })?;
             note = join_notes(note, kept);

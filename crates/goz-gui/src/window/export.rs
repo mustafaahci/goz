@@ -40,10 +40,10 @@ impl App {
         if location::is_data_file(&path) {
             msgbox::show(
                 self.hwnd,
-                &format!(
+                &crate::text::fmt(
                     "{} is one of goz-gui's own files; an export would replace it. \
                      Choose another file.",
-                    path.display()
+                    &[&path.display()],
                 ),
                 "Export",
                 MB_OK | MB_ICONWARNING,
@@ -105,12 +105,11 @@ impl App {
         // No timer takes the note away.
         win::kill_timer(self.hwnd, TIMER_NOTE);
         *self.note.borrow_mut() = Some(if total == 0 {
-            "Exporting...".to_owned()
+            crate::text::tr("Exporting...").to_owned()
         } else {
-            format!(
+            crate::text::fmt(
                 "Exporting {} of {}...",
-                format::grouped(done),
-                format::grouped(total)
+                &[&format::grouped(done), &format::grouped(total)],
             )
         });
         self.invalidate_status();
@@ -124,16 +123,18 @@ impl App {
             running.finish();
         }
         let note = match ended {
-            Ended::Written(n, path) => format!(
+            Ended::Written(n, path) => crate::text::fmt(
                 "Exported {} {} to {}",
-                format::grouped(n),
-                if n == 1 { "item" } else { "items" },
-                path.display()
+                &[
+                    &format::grouped(n),
+                    &crate::text::tr(if n == 1 { "item" } else { "items" }),
+                    &path.display(),
+                ],
             ),
-            Ended::Stopped => "Export cancelled".to_owned(),
+            Ended::Stopped => crate::text::tr("Export cancelled").to_owned(),
             Ended::Failed(why) => {
                 sys::beep(MB_ICONWARNING);
-                format!("Export failed: {why}")
+                crate::text::fmt("Export failed: {}", &[&why])
             }
         };
         self.show_note(note);

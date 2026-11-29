@@ -248,7 +248,7 @@ pub fn pick_folder(owner: HWND, start: &str) -> Option<String> {
         let start: Vec<u16> = start.encode_utf16().collect();
         dialog.set_folder(&start);
     }
-    dialog.set_title("Select a folder");
+    dialog.set_title(crate::text::tr("Select a folder"));
     if !dialog.show(owner) {
         return None;
     }
@@ -671,7 +671,10 @@ impl Dlg<'_> {
 
     fn form(&self, dlg: HWND) -> Result<Form, Problem> {
         let bad = |field, what: &str| Problem {
-            message: format!("Type the {what} size as a whole number."),
+            message: crate::text::fmt(
+                "Type the {} size as a whole number.",
+                &[&crate::text::tr(what)],
+            ),
             field,
         };
         Ok(Form {

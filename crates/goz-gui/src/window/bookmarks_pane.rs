@@ -56,7 +56,7 @@ use crate::bookmarks::tree::Item;
 use crate::bookmarks::{Bookmarks, Kind, one_line};
 use crate::menu::{self, Item as MenuItem};
 use crate::paint::fill;
-use crate::pane::PaneContent;
+use crate::pane::{PaneContent, PaneEvent};
 use crate::sidebars::{self, Shown};
 use crate::treeview::{self, Images, New, Source, TreeItem};
 use crate::win::class::{self, Create};
@@ -709,6 +709,15 @@ fn tree_proc(click: &Cell<POINT>, m: &Msg) -> LRESULT {
 }
 
 impl PaneContent for BookmarksPane {
+    fn event(&self, _app: &App, event: PaneEvent) {
+        if event == PaneEvent::Relanguage {
+            let edit = self.edit.get();
+            if !edit.is_null() {
+                edit::set_cue_banner(edit, crate::text::tr("Search bookmarks"), true);
+            }
+        }
+    }
+
     fn colours(&self, app: &App) -> crate::theme::Ink {
         app.pal.get().ink(
             crate::colors::Item::BookmarksSidebar,
@@ -754,7 +763,7 @@ impl PaneContent for BookmarksPane {
         let click = Rc::clone(&self.click);
         subclass::set(tree, &TREE, move |m| tree_proc(&click, m));
         // The box copies its cue; shown even with the keyboard in it.
-        edit::set_cue_banner(edit, "Search bookmarks", true);
+        edit::set_cue_banner(edit, crate::text::tr("Search bookmarks"), true);
         let ex = TVS_EX_DOUBLEBUFFER | TVS_EX_AUTOHSCROLL;
         tv::set_extended_style(tree, ex, ex);
         self.plain.set(treeview::plain_icons());

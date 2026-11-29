@@ -5,10 +5,13 @@
 //! changes (checks, radio dots, greyed items, and the File menu's selection
 //! part) are set when their menu opens, from a [`State`] the window fills in.
 
+use std::borrow::Cow;
+
 use windows_sys::Win32::UI::WindowsAndMessaging::{HMENU, MFS_GRAYED};
 
 use crate::columns::{self, COL_NAME, COLS};
 use crate::filter::Filter;
+use crate::text;
 use crate::win::menu::{self as wmenu, By, NewItem};
 
 // File, and the row context menu.
@@ -212,12 +215,28 @@ pub enum Item<'a> {
     Cmd(u16, &'a str),
     /// One of a group of which exactly one is checked, shown with a dot.
     Radio(u16, &'a str),
+    /// Items whose labels already contain the text to display (a user name or path).
+    RawCmd(u16, &'a str),
+    RawRadio(u16, &'a str),
+    RawSub(&'a str, HMENU),
     Sep,
     Sub(&'a str, HMENU),
     /// Text that runs nothing, greyed: what an empty folder shows.
     Greyed(&'a str),
 }
-use Item::{Cmd, Greyed, Radio, Sep, Sub};
+use Item::{Cmd, Greyed, Radio, RawCmd, RawRadio, RawSub, Sep, Sub};
+
+impl<'a> Item<'a> {
+    fn display_label(&self, lang: text::Lang) -> Cow<'a, str> {
+        match *self {
+            Cmd(_, label) | Radio(_, label) | Greyed(label) | Sub(label, _) => {
+                Cow::Owned(text::menu_label(lang, label))
+            }
+            RawCmd(_, label) | RawRadio(_, label) | RawSub(label, _) => Cow::Borrowed(label),
+            Sep => Cow::Borrowed(""),
+        }
+    }
+}
 
 fn append(menu: HMENU, item: &Item<'_>) {
     insert(menu, u32::MAX, item);
@@ -225,12 +244,14 @@ fn append(menu: HMENU, item: &Item<'_>) {
 
 /// Puts `item` at position `pos` of `menu` (`u32::MAX`: at the end).
 fn insert(menu: HMENU, pos: u32, item: &Item<'_>) {
+    let text = item.display_label(text::lang());
+    let label = text.as_ref();
     let new = match *item {
-        Cmd(id, label) => NewItem::command(u32::from(id), label),
-        Radio(id, label) => NewItem::command(u32::from(id), label).radio(),
+        Cmd(id, _) | RawCmd(id, _) => NewItem::command(u32::from(id), label),
+        Radio(id, _) | RawRadio(id, _) => NewItem::command(u32::from(id), label).radio(),
         Sep => NewItem::separator(),
-        Greyed(label) => NewItem::text(label).state(MFS_GRAYED),
-        Sub(label, sub) => NewItem::submenu(label, sub),
+        Greyed(_) => NewItem::text(label).state(MFS_GRAYED),
+        Sub(_, sub) | RawSub(_, sub) => NewItem::submenu(label, sub),
     };
     // Windows copies the text.
     wmenu::insert(menu, pos, &new);
@@ -523,7 +544,7 @@ pub fn fill_file(file: HMENU, selection: bool, shown: &[bool; COLS]) {
 /// empty search as `(Empty)`.
 pub fn label(text: &str) -> String {
     if text.is_empty() {
-        return "(Empty)".into();
+        return text::tr("(Empty)").into();
     }
     text.replace('&', "&&").replace('\t', " ")
 }
@@ -566,7 +587,7 @@ pub fn fill_history(
     append(history, &Sep);
     for (i, entry) in entries.iter().take(NAV_ENTRIES).enumerate() {
         let id = NAV_ENTRY_FIRST + i as u16;
-        append(history, &Radio(id, &label(entry)));
+        append(history, &RawRadio(id, &label(entry)));
         check(history, id, current == Some(i));
     }
 }
@@ -601,7 +622,7 @@ fn add_marks(menu: HMENU, marks: &[Mark], next: &mut usize) {
             Mark::Bookmark(name) => {
                 if *next < BOOKMARKS {
                     let name = label(&name.replace(['\r', '\n'], " "));
-                    append(menu, &Cmd(BOOKMARK_FIRST + *next as u16, &name));
+                    append(menu, &RawCmd(BOOKMARK_FIRST + *next as u16, &name));
                 }
                 *next += 1;
             }
@@ -612,7 +633,7 @@ fn add_marks(menu: HMENU, marks: &[Mark], next: &mut usize) {
                 if wmenu::count(sub) <= 0 {
                     append(sub, &Greyed("(Empty)"));
                 }
-                append(menu, &Sub(&label(&name.replace(['\r', '\n'], " ")), sub));
+                append(menu, &RawSub(&label(&name.replace(['\r', '\n'], " ")), sub));
             }
         }
     }
@@ -747,7 +768,13 @@ pub fn filter_menu(current: Filter) -> HMENU {
         .filter(|f| f.menu_id() != 0)
         .collect();
     for &filter in &all {
-        append(menu, &Radio(filter.menu_id(), filter.label()));
+        let id = filter.menu_id();
+        let label = filter.label();
+        let item = match filter {
+            Filter::Custom(_) => RawRadio(id, label),
+            _ => Radio(id, label),
+        };
+        append(menu, &item);
     }
     let filters: Vec<u16> = all.into_iter().map(Filter::menu_id).collect();
     radio(menu, &filters, current.menu_id());
@@ -767,7 +794,7 @@ pub fn set_custom_filters(search: HMENU, filters: &[(u16, &str)]) {
         return;
     };
     for (i, &(cmd, label)) in filters.iter().enumerate() {
-        insert(search, at + i as u32, &Radio(cmd, label));
+        insert(search, at + i as u32, &RawRadio(cmd, label));
     }
 }
 
@@ -815,7 +842,10 @@ pub fn header_menu(shown: &[bool; COLS], on: Option<usize>) -> HMENU {
 pub fn columns_menu(ids: &[usize]) -> HMENU {
     let menu = popup(&[]);
     for &id in ids {
-        append(menu, &Cmd(COLUMN_FIRST + id as u16, columns::title(id)));
+        append(
+            menu,
+            &Cmd(COLUMN_FIRST + id as u16, columns::display_title(id)),
+        );
     }
     menu
 }
@@ -952,5 +982,14 @@ mod tests {
         assert_eq!(label(""), "(Empty)");
         assert_eq!(label("R&D notes"), "R&&D notes");
         assert_eq!(label("a\tb"), "a b");
+        let lang = text::Lang::ZhCn;
+        assert_eq!(Cmd(1, "Name").display_label(lang), "名称");
+        for item in [
+            RawCmd(1, "Name"),
+            RawRadio(2, "Name"),
+            RawSub("Name", core::ptr::null_mut()),
+        ] {
+            assert_eq!(item.display_label(lang), "Name");
+        }
     }
 }
