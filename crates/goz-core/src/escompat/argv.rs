@@ -986,7 +986,7 @@ pub(super) const SWITCHES: &[Switch] = &[
         group: Group::Other,
         quick: false,
         help: "Print gozd's index options; set KEY=0|1 ... changes them, from an elevated \
-               prompt: index_date_created, index_attributes ... (see README)",
+               prompt: index_date_created, index_attributes ... (see USAGE.md)",
     },
     row(
         &["argv"],

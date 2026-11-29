@@ -47,8 +47,8 @@ jobs:
       - name: Build release binaries
         run: cargo build --release
 
-      # Bundle both binaries with the license and readme into one archive named
-      # after the tag, so the download is self-contained.
+      # Bundle both binaries with the license, readme and usage guide into one
+      # archive named after the tag, so the download is self-contained.
       - name: Package archive
         shell: pwsh
         run: |
@@ -57,7 +57,8 @@ jobs:
             target/release/goz.exe, `
             target/release/gozd.exe, `
             LICENSE, `
-            README.md
+            README.md, `
+            docs/USAGE.md
 
       - name: Publish release
         uses: softprops/action-gh-release@v3
