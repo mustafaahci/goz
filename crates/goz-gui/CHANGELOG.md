@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
 ### Added
 
 - Simplified Chinese (`zh-CN`) for the interface, with Options → General → Language (the system's language, English, or Chinese) applied at once: menus, dialogs, the status bar, the panes and Help → Search Syntax. Terms follow Everything 1.5's Chinese; settings values and the files goz-gui keeps stay English.
@@ -44,5 +46,6 @@ The first release: a native Windows front end for [goz](https://github.com/musta
 - Settings in `%APPDATA%\goz-gui`, or beside the exe for portable use (a `goz-gui.ini` there with `app_data=0`).
 - With gozd v0.7.0 or newer: live results from gozd's change notifications instead of polling; Date Created, Date Accessed, Attributes and Date Recently Changed columns and sorting by them; folder sizes; Options → Indexes; and Everything 1.5's search syntax (OR, NOT, groups, modifiers, macros), with `content:` terms anywhere in it.
 
-[Unreleased]: https://github.com/mustafaahci/goz-gui/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/mustafaahci/goz-gui/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mustafaahci/goz-gui/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mustafaahci/goz-gui/releases/tag/v0.1.0
