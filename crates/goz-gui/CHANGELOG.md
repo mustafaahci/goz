@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- One installer for all of goz: `goz-vX.Y.Z-x64.msi` installs goz-gui, the gozd service and the `goz` command for every user, and asks for an administrator. It replaces `goz-gui-vX.Y.Z-x64.msi`, which installed goz-gui alone.
+
+### Changed
+
+- The installed goz-gui is now in `C:\Program Files\goz`. When it first starts it closes and uninstalls a goz-gui that 0.8.0's installer or an older one put in the user's own folder. Settings are kept, and starting with Windows, the folder item, `goz:` links, `.efu` files and the Desktop shortcut go on working. A taskbar pin to the old goz-gui has to be made again.
+
 ## [0.8.0] - 2026-12-25
 
 ### Changed

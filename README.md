@@ -29,7 +29,7 @@ It indexes every filename on your fixed NTFS volumes, keeps the index in sync as
   </picture>
 </a>
 
-Install the goz service first ([Install](#install)), then `goz-gui-vX.Y.Z-x64.msi` from the same [release](https://github.com/mustafaahci/goz/releases/latest), or the portable `goz-gui` zip. Its [README](crates/goz-gui/README.md) has the details.
+goz's installer includes it ([Install](#install)); there is a portable `goz-gui` zip too. Its [README](crates/goz-gui/README.md) has the details.
 
 ## Requirements
 
@@ -39,14 +39,19 @@ Install the goz service first ([Install](#install)), then `goz-gui-vX.Y.Z-x64.ms
 
 ## Install
 
-Download `goz-vX.Y.Z-windows-x86_64.zip` from the [latest release](https://github.com/mustafaahci/goz/releases/latest), or build both binaries with `cargo build --release`.
+Download `goz-vX.Y.Z-x64.msi` from the [latest release](https://github.com/mustafaahci/goz/releases/latest) and open it. Windows asks for an administrator once; then the service is running, goz-gui is in the Start menu and `goz` works in a new terminal. A newer MSI upgrades an older one.
 
 | Binary | Role |
 | --- | --- |
 | `gozd.exe` | The indexing service. Runs elevated, owns the index, serves queries. |
 | `goz.exe` | The command-line client. Runs as you. |
+| `goz-gui.exe` | The [desktop app](#desktop-app). Runs as you. |
 
-From an elevated terminal, install gozd as an auto-start Windows service:
+The installer is not code-signed yet, so Windows may say "Windows protected your PC" when you open it: choose **More info → Run anyway**.
+
+### Without the installer
+
+`goz-vX.Y.Z-windows-x86_64.zip` in the same release has `goz.exe` and `gozd.exe`; `cargo build --release` builds them. From an elevated terminal, install gozd as an auto-start Windows service:
 
 ```
 gozd install     # copy to C:\Program Files\goz, register and start

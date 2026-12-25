@@ -60,16 +60,18 @@ goz-gui is a native Windows front end for **goz**, the open-source instant file 
 ## Requirements
 
 - Windows 10 or 11, 64-bit.
-- **gozd**, goz's search service, installed and running. Download `goz-vX.Y.Z-windows-x86_64.zip` from the [latest release](https://github.com/mustafaahci/goz/releases/latest) and run `gozd.exe install` in an elevated terminal: it registers gozd as an auto-start Windows service and starts it.
+- **gozd**, goz's search service, installed and running. The installer below sets it up. With the portable zip, get `goz-vX.Y.Z-windows-x86_64.zip` too and run `gozd.exe install` in an elevated terminal: it registers gozd as an auto-start Windows service and starts it.
 
 gozd v0.7.0 or newer is recommended. It adds change notifications, folder sizes, sorting by Date Created, Date Accessed, Attributes and Date Recently Changed, Options → Indexes, and Everything 1.5's OR, NOT and groups. goz-gui asks gozd what it supports, so with gozd v0.6.0 everything else works as before.
 
 ## Install
 
-Download one of these from the same [release](https://github.com/mustafaahci/goz/releases/latest) as gozd:
+Download one of these from the [latest release](https://github.com/mustafaahci/goz/releases/latest):
 
-- **Installer (recommended):** `goz-gui-vX.Y.Z-x64.msi`. It installs for the current user only, with no administrator prompt, to `%LocalAppData%\Programs\goz-gui`, and adds goz-gui to the Start menu and to Settings → Apps → Installed apps, where you can uninstall it. A newer MSI upgrades an older one in place. Silent install: `msiexec /i goz-gui-vX.Y.Z-x64.msi /qn`.
+- **Installer (recommended):** `goz-vX.Y.Z-x64.msi`. It installs goz-gui, the gozd service and the `goz` command for every user, to `C:\Program Files\goz`, and asks for an administrator. It adds goz-gui to the Start menu and goz to Settings → Apps → Installed apps, where you can uninstall it. A newer MSI upgrades an older one in place. Silent install, from an elevated terminal: `msiexec /i goz-vX.Y.Z-x64.msi /qn`.
 - **Portable:** `goz-gui-vX.Y.Z-windows-x86_64.zip`. Unzip it anywhere and run `goz-gui.exe`. Settings go to `%APPDATA%\goz-gui`; to keep them next to the exe instead, put a `goz-gui.ini` containing `app_data=0` beside it.
+
+**Coming from goz-gui 0.8.0 or older?** That installer was for one user only. Install the new one over it: when the new goz-gui first starts, it closes the old one, removes it, and keeps your settings and what you turned on in Options → General. A taskbar pin to the old goz-gui has to be made again.
 
 `SHA256SUMS.txt` lists the checksums; compare them with `Get-FileHash <file>` in PowerShell.
 

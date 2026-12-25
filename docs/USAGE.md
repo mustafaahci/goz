@@ -65,6 +65,8 @@ With `-size` and `-dm` the listing shows `es.exe`'s console columns: the size ri
 
 ## Running the service
 
+goz's installer (`goz-vX.Y.Z-x64.msi`) sets up the service, and removes it when goz is uninstalled in Settings. With the zip, `gozd install` does it. Both use the same service and the same folder, so the installer takes over a service that `gozd install` set up.
+
 `gozd install` copies `gozd.exe` to `C:\Program Files\goz` and registers that copy, as Everything's installer does. The service runs as SYSTEM, so the file it starts must sit where only administrators can write; the folder you downloaded or built it in is writable by every program you run. To upgrade, run `install` again from the new `gozd.exe`: it stops the service, replaces the copy and starts it again.
 
 When the service is not running, `goz` says what state the `goz` service is in (not installed, stopped, disabled or still starting) and prints the commands that fix it.

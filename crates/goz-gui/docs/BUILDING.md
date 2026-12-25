@@ -24,20 +24,24 @@ The `release-gui` profile uses fat LTO, one codegen unit, `panic = "abort"` and 
 
 ## The MSI installer
 
-[`installer/goz-gui.wxs`](../installer/goz-gui.wxs) is a per-user WiX v5 package: it installs to `%LocalAppData%\Programs\goz-gui` with no administrator prompt, adds a Start menu shortcut and an entry in Settings → Apps, and upgrades an older goz-gui in place. To build it after the build above, install WiX 5 and its UI extension once:
+[`installer/goz.wxs`](../../../installer/goz.wxs) is a per-machine WiX v5 package with goz, gozd and goz-gui: it installs to `C:\Program Files\goz`, sets up the service, puts the folder on the PATH, adds a Start menu shortcut and an entry in Settings → Apps, and upgrades an older goz in place. To build it after the build above and a `cargo build --release`, install WiX 5 and its UI extension once:
 
 ```
 dotnet tool install --global wix --version 5.0.2
 wix extension add -g WixToolset.UI.wixext/5.0.2
 ```
 
-then run [`installer/build-msi.ps1`](../installer/build-msi.ps1) (Windows PowerShell 5.1 or PowerShell 7):
+then run [`installer/build-msi.ps1`](../../../installer/build-msi.ps1) (Windows PowerShell 5.1 or PowerShell 7):
 
 ```
-./crates/goz-gui/installer/build-msi.ps1 -Validate
+./installer/build-msi.ps1 -Validate
 ```
 
-It takes the version from the workspace's `Cargo.toml`, makes the license page from `LICENSE`, and writes `target\installer\goz-gui-v<version>-x64.msi`; `-Validate` also runs Windows Installer's ICE validation.
+It takes the version from the workspace's `Cargo.toml`, makes the license page from `LICENSE`, and writes `target\installer\goz-v<version>-x64.msi`; `-Validate` also runs Windows Installer's ICE validation.
+
+[`installer/test-msi.ps1`](../../../installer/test-msi.ps1) installs, upgrades and uninstalls the package for real, starting from what 0.8.0 left. It is for a machine to throw away; the [Installer workflow](../../../.github/workflows/installer.yml) runs it on a GitHub runner.
+
+goz-gui's own package, up to 0.8.0, was per user, and Windows Installer does not upgrade such a product from a per-machine package. The installed goz-gui removes it as the user when it starts: see [`src/old_install.rs`](../src/old_install.rs).
 
 ## Releases
 
@@ -46,6 +50,6 @@ goz-gui is released with goz, under the same version, by [`.github/workflows/rel
 1. Set the version in the workspace's [`Cargo.toml`](../../../Cargo.toml) and move the `[Unreleased]` notes in [`CHANGELOG.md`](../CHANGELOG.md) under a section for it.
 2. Tag and push: `git tag v0.8.0 && git push origin v0.8.0`.
 
-The workflow checks that the tag matches `Cargo.toml`, builds with `--locked`, and publishes one GitHub Release with goz's zip, `goz-gui-vX.Y.Z-windows-x86_64.zip` (the exe, `LICENSE`, `README.md` and `docs/`), `goz-gui-vX.Y.Z-x64.msi` and `SHA256SUMS.txt`. The release text is that version's section of `CHANGELOG.md` followed by GitHub's generated notes; a tag with a `-` (`v0.8.0-rc.1`) is marked as a pre-release.
+The workflow checks that the tag matches `Cargo.toml`, builds with `--locked`, and publishes one GitHub Release with `goz-vX.Y.Z-x64.msi`, goz's zip, `goz-gui-vX.Y.Z-windows-x86_64.zip` (the exe, `LICENSE`, `README.md` and `docs/`) and `SHA256SUMS.txt`. The release text is that version's section of `CHANGELOG.md` followed by GitHub's generated notes; a tag with a `-` (`v0.8.0-rc.1`) is marked as a pre-release.
 
 Versions up to 0.2.0 were released from [mustafaahci/goz-gui](https://github.com/mustafaahci/goz-gui/releases); here their tags are `goz-gui-v0.1.0` and `goz-gui-v0.2.0`.
