@@ -6,9 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-25
+
 ### Changed
 
-- goz-gui now lives in [goz](https://github.com/mustafaahci/goz)'s repository and is released with it, under the same version: the version goes from 0.2.0 to goz's. The MSI upgrades an installed goz-gui in place as before.
+- goz-gui now lives in [goz](https://github.com/mustafaahci/goz)'s repository and is released with it, under the same version, so 0.8.0 follows 0.2.0. The MSI upgrades an installed goz-gui in place as before.
 
 ## [0.2.0] - 2026-11-30
 
@@ -50,6 +52,7 @@ The first release: a native Windows front end for [goz](https://github.com/musta
 - Settings in `%APPDATA%\goz-gui`, or beside the exe for portable use (a `goz-gui.ini` there with `app_data=0`).
 - With gozd v0.7.0 or newer: live results from gozd's change notifications instead of polling; Date Created, Date Accessed, Attributes and Date Recently Changed columns and sorting by them; folder sizes; Options → Indexes; and Everything 1.5's search syntax (OR, NOT, groups, modifiers, macros), with `content:` terms anywhere in it.
 
-[Unreleased]: https://github.com/mustafaahci/goz/compare/goz-gui-v0.2.0...HEAD
+[Unreleased]: https://github.com/mustafaahci/goz/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/mustafaahci/goz/compare/goz-gui-v0.2.0...v0.8.0
 [0.2.0]: https://github.com/mustafaahci/goz/compare/goz-gui-v0.1.0...goz-gui-v0.2.0
 [0.1.0]: https://github.com/mustafaahci/goz-gui/releases/tag/v0.1.0
