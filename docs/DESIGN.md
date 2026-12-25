@@ -2,12 +2,13 @@
 
 ## Workspace
 
-goz is four crates:
+goz is five crates:
 
 - **`goz-core`**: pure, OS-agnostic. USN/MFT parsing, the index, the query engine, the wire protocol, CSV output, and `es`-compatible argv parsing. Tests run on any OS.
 - **`goz-winfs`**: the thin `unsafe` Win32 layer (`windows-sys` only). Buffers, typed structs, and opaque handles; it never parses an ioctl record payload. It depends on nothing else in the workspace, enforced by cargo-deny.
 - **`goz-daemon`** (`gozd`): bootstrap, USN journal tail, the tokio named-pipe server, and Windows service integration.
 - **`goz-cli`** (`goz`): the `es`-compatible CLI and the blocking named-pipe client.
+- **`goz-gui`**: the desktop app, on plain Win32. It talks to gozd over the same pipe and is built with a release profile of its own ([Building](../crates/goz-gui/docs/BUILDING.md)). Its `unsafe` is confined to `src/win` ([the Win32 boundary](../crates/goz-gui/docs/WIN.md)).
 
 ## Index coherence
 

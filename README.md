@@ -19,17 +19,17 @@ It indexes every filename on your fixed NTFS volumes, keeps the index in sync as
 
 ## Desktop app
 
-**[goz-gui](https://github.com/mustafaahci/goz-gui)** is the desktop app for goz, with Everything 1.5's window, menus and keys: results as you type, tabs, sidebars, a preview pane and thumbnails.
+**[goz-gui](crates/goz-gui/README.md)** is the desktop app for goz, with Everything 1.5's window, menus and keys: results as you type, tabs, sidebars, a preview pane and thumbnails.
 
-<a href="https://github.com/mustafaahci/goz-gui">
+<a href="crates/goz-gui/README.md">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mustafaahci/goz-gui/main/docs/images/hero-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mustafaahci/goz-gui/main/docs/images/hero-light.png">
-    <img src="https://raw.githubusercontent.com/mustafaahci/goz-gui/main/docs/images/hero-light.png" alt="goz-gui showing search results as you type, with the Preview pane open" width="800">
+    <source media="(prefers-color-scheme: dark)" srcset="crates/goz-gui/docs/images/hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="crates/goz-gui/docs/images/hero-light.png">
+    <img src="crates/goz-gui/docs/images/hero-light.png" alt="goz-gui showing search results as you type, with the Preview pane open" width="800">
   </picture>
 </a>
 
-Install the goz service first ([Install](#install)), then goz-gui from its [latest release](https://github.com/mustafaahci/goz-gui/releases/latest).
+Install the goz service first ([Install](#install)), then `goz-gui-vX.Y.Z-x64.msi` from the same [release](https://github.com/mustafaahci/goz/releases/latest), or the portable `goz-gui` zip. Its [README](crates/goz-gui/README.md) has the details.
 
 ## Requirements
 
@@ -39,7 +39,7 @@ Install the goz service first ([Install](#install)), then goz-gui from its [late
 
 ## Install
 
-Download `goz.exe` and `gozd.exe` from the [latest release](https://github.com/mustafaahci/goz/releases/latest), or build them with `cargo build --release`.
+Download `goz-vX.Y.Z-windows-x86_64.zip` from the [latest release](https://github.com/mustafaahci/goz/releases/latest), or build both binaries with `cargo build --release`.
 
 | Binary | Role |
 | --- | --- |
@@ -74,6 +74,7 @@ See the **[usage guide](docs/USAGE.md)** for every switch, the full search synta
 
 | Document | Contents |
 | --- | --- |
+| [Desktop app](crates/goz-gui/README.md) | goz-gui: features, keyboard shortcuts, installing and building it |
 | [Usage guide](docs/USAGE.md) | Command line, running the service, search syntax, index options, content search, protocol |
 | [Benchmarks](docs/BENCHMARKS.md) | Speed, memory and startup against Everything 1.5 and 1.4 |
 | [Design](docs/DESIGN.md) | How the index is built, kept in sync and queried |

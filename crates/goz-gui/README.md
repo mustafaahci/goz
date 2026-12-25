@@ -6,10 +6,10 @@
 
 **Everything-style desktop search for Windows, powered by [goz](https://github.com/mustafaahci/goz).**
 
-[![CI](https://github.com/mustafaahci/goz-gui/actions/workflows/ci.yml/badge.svg)](https://github.com/mustafaahci/goz-gui/actions/workflows/ci.yml)
+[![CI](https://github.com/mustafaahci/goz/actions/workflows/ci.yml/badge.svg)](https://github.com/mustafaahci/goz/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](#requirements)
-[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange.svg)](../../rust-toolchain.toml)
 
 </div>
 
@@ -60,13 +60,13 @@ goz-gui is a native Windows front end for **goz**, the open-source instant file 
 ## Requirements
 
 - Windows 10 or 11, 64-bit.
-- **gozd**, goz's search service, installed and running. Download `goz.exe` and `gozd.exe` from the [latest goz release](https://github.com/mustafaahci/goz/releases/latest) and run `gozd.exe install` in an elevated terminal: it registers gozd as an auto-start Windows service and starts it.
+- **gozd**, goz's search service, installed and running. Download `goz-vX.Y.Z-windows-x86_64.zip` from the [latest release](https://github.com/mustafaahci/goz/releases/latest) and run `gozd.exe install` in an elevated terminal: it registers gozd as an auto-start Windows service and starts it.
 
 gozd v0.7.0 or newer is recommended. It adds change notifications, folder sizes, sorting by Date Created, Date Accessed, Attributes and Date Recently Changed, Options → Indexes, and Everything 1.5's OR, NOT and groups. goz-gui asks gozd what it supports, so with gozd v0.6.0 everything else works as before.
 
 ## Install
 
-Download one of these from the [latest goz-gui release](https://github.com/mustafaahci/goz-gui/releases/latest):
+Download one of these from the same [release](https://github.com/mustafaahci/goz/releases/latest) as gozd:
 
 - **Installer (recommended):** `goz-gui-vX.Y.Z-x64.msi`. It installs for the current user only, with no administrator prompt, to `%LocalAppData%\Programs\goz-gui`, and adds goz-gui to the Start menu and to Settings → Apps → Installed apps, where you can uninstall it. A newer MSI upgrades an older one in place. Silent install: `msiexec /i goz-gui-vX.Y.Z-x64.msi /qn`.
 - **Portable:** `goz-gui-vX.Y.Z-windows-x86_64.zip`. Unzip it anywhere and run `goz-gui.exe`. Settings go to `%APPDATA%\goz-gui`; to keep them next to the exe instead, put a `goz-gui.ini` containing `app_data=0` beside it.
@@ -105,7 +105,7 @@ Some searches to try:
 | `invoice\|receipt !draft` | Invoices or receipts, but no drafts (gozd v0.7.0 or newer) |
 | `*.txt content:"to do"` | Text files that contain "to do" (read by goz-gui, not by gozd) |
 
-Help → Search Syntax lists everything the search box accepts; goz's README has the [full syntax](https://github.com/mustafaahci/goz#search-syntax).
+Help → Search Syntax lists everything the search box accepts; goz's usage guide has the [full syntax](https://github.com/mustafaahci/goz/blob/main/docs/USAGE.md#search-syntax).
 
 ## How it works
 
@@ -124,21 +124,21 @@ goz-gui talks to gozd over its named pipe with goz's own protocol crates, after 
 You need Rust 1.94 or newer with the MSVC toolchain (the Visual Studio Build Tools' C++ linker).
 
 ```
-git clone https://github.com/mustafaahci/goz-gui
-cd goz-gui
-cargo build --release
+git clone https://github.com/mustafaahci/goz
+cd goz
+cargo build --profile release-gui -p goz-gui
 ```
 
-This produces `target\release\goz-gui.exe`, a single exe with the C runtime linked in. To build the MSI as well, see [docs/BUILDING.md](docs/BUILDING.md).
+This produces `target\release-gui\goz-gui.exe`, a single exe with the C runtime linked in. To build the MSI as well, see [docs/BUILDING.md](docs/BUILDING.md).
 
 ## Contributing
 
 Issues and pull requests are welcome. Before you open a pull request, run the checks CI runs:
 
 ```
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 When you try a change by hand, point `GOZ_GUI_DATA_DIR` and `GOZ_GUI_REG_ROOT` at test locations so the build you are testing leaves your own settings and registry alone; [docs/TESTING.md](docs/TESTING.md) lists every test hook.

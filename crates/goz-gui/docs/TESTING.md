@@ -4,15 +4,15 @@ How goz-gui is tested, and the hooks that keep a build under test away from your
 
 ## Automated checks
 
-CI runs these on every push to `main` and every pull request ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)); run them before you send a change:
+CI runs these on every push to `main` and every pull request ([`.github/workflows/ci.yml`](../../../.github/workflows/ci.yml)); run them from the root of the repository before you send a change:
 
 ```
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-`cargo test` runs the unit tests (settings, INI, columns, placement, file store, …); they write only to temporary folders. The shell test builds the Explorer menu and the data object of system files in process and only reads them.
+`cargo test -p goz-gui` runs goz-gui's alone: the unit tests (settings, INI, columns, placement, file store, …); they write only to temporary folders. The shell test builds the Explorer menu and the data object of system files in process and only reads them.
 
 ## Test hooks
 
