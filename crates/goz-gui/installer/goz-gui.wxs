@@ -17,7 +17,7 @@
   and are kept on uninstall.
 
   Built by installer/build-msi.ps1, which passes these variables:
-    Version     X.Y.Z (Cargo.toml's version, without a pre-release suffix)
+    Version     X.Y.Z (goz's version, without a pre-release suffix)
     ExeFile     the release goz-gui.exe
     LicenseFile LICENSE
     LicenseRtf  LICENSE as RTF, for the license page (made by the script)
@@ -59,9 +59,9 @@
     <!-- Settings > Apps -->
     <Icon Id="goz.ico" SourceFile="$(IconFile)" />
     <Property Id="ARPPRODUCTICON" Value="goz.ico" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/mustafaahci/goz-gui" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/mustafaahci/goz-gui" />
-    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/mustafaahci/goz-gui/releases" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/mustafaahci/goz" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/mustafaahci/goz" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/mustafaahci/goz/releases" />
     <Property Id="ARPCONTACT" Value="Mustafa Ahci" />
 
     <!-- Welcome and license, then Install. It also sets ARPNOMODIFY: with

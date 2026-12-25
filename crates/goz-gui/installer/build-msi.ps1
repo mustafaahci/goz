@@ -13,17 +13,17 @@ Needs WiX v5 and its UI extension, for example:
     wix extension add -g WixToolset.UI.wixext/5.0.2
 
 .EXAMPLE
-cargo build --release --locked
-./installer/build-msi.ps1 -Validate
-# target\installer\goz-gui-v0.1.0-x64.msi
+cargo build --profile release-gui --locked -p goz-gui
+./crates/goz-gui/installer/build-msi.ps1 -Validate
+# target\installer\goz-gui-v0.8.0-x64.msi
 #>
 [CmdletBinding()]
 param(
     # The goz-gui.exe to package.
-    [string] $Exe = (Join-Path $PSScriptRoot '..\target\release\goz-gui.exe'),
+    [string] $Exe = (Join-Path $PSScriptRoot '..\..\..\target\release-gui\goz-gui.exe'),
     # Where the .msi goes (made if missing).
-    [string] $OutDir = (Join-Path $PSScriptRoot '..\target\installer'),
-    # The version; Cargo.toml's when not given.
+    [string] $OutDir = (Join-Path $PSScriptRoot '..\..\..\target\installer'),
+    # The version; the workspace's (goz's Cargo.toml) when not given.
     [string] $Version,
     # The wix command, or a path to wix.exe.
     [string] $Wix = 'wix',
@@ -44,7 +44,7 @@ $license = Join-Path $root 'LICENSE'
 $icon = Join-Path $root 'assets\goz.ico'
 
 if (-not $Version) {
-    $line = Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
+    $line = Select-String -Path (Join-Path $root '..\..\Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
         Select-Object -First 1
     if (-not $line) { throw 'Cargo.toml has no version line' }
     $Version = $line.Matches[0].Groups[1].Value

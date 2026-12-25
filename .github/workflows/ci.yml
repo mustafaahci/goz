@@ -17,10 +17,16 @@ env:
 
 jobs:
   test:
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          # goz-gui is Win32 throughout, so the ubuntu leg leaves it out.
+          - os: ubuntu-latest
+            packages: --workspace --exclude goz-gui
+          - os: windows-latest
+            packages: --workspace
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -34,14 +40,14 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy ${{ matrix.packages }} --all-targets
 
-      # The ubuntu leg is the load-bearing half of the purity contract: goz-core
-      # is 9.8k of the workspace's 14.3k lines and green here means none of it
-      # *calls* a Windows API. (Only *calls*: an unused platform dep would still
-      # link. The declared-dep half is the allowlist below.)
+      # The ubuntu leg is the load-bearing half of the purity contract: green
+      # here means nothing in goz-core *calls* a Windows API. (Only *calls*: an
+      # unused platform dep would still link. The declared-dep half is the
+      # allowlist below.)
       - name: Test
-        run: cargo test --workspace
+        run: cargo test ${{ matrix.packages }}
 
       # The architecture doc comments in lib.rs are the design record, and
       # RUSTFLAGS above does not reach rustdoc, so their intra-doc links rot
@@ -49,7 +55,7 @@ jobs:
       - name: Docs
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --document-private-items
+        run: cargo doc ${{ matrix.packages }} --no-deps --document-private-items
 
       # goz-core's direct deps are a closed set, so assert the set itself: an
       # allowlist fails on anything unforeseen, where the denylist this replaces
