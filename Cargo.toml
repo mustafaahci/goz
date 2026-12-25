@@ -5,6 +5,15 @@ members = [
     "crates/goz-winfs",
     "crates/goz-daemon",
     "crates/goz-cli",
+    "crates/goz-gui",
+]
+# What a plain `cargo build` builds: the service and its client. goz-gui has a
+# release profile of its own, so it is built by name (see `release-gui`).
+default-members = [
+    "crates/goz-core",
+    "crates/goz-winfs",
+    "crates/goz-daemon",
+    "crates/goz-cli",
 ]
 
 [workspace.package]
@@ -99,6 +108,23 @@ undocumented_unsafe_blocks = "deny"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# goz-gui's release build. Cargo takes `panic` for a whole build, not for one
+# package, and gozd must unwind: its supervisor catches a panic and keeps the
+# index's writers running. So the GUI aborts in a profile of its own:
+# `cargo build -p goz-gui --profile release-gui`.
+[profile.release-gui]
+inherits = "release"
+panic = "abort"
+strip = true
+
+# Quick optimized builds of goz-gui for testing: thin LTO and parallel codegen
+# build in a fraction of release-gui's time.
+[profile.fast-gui]
+inherits = "release-gui"
+lto = "thin"
+codegen-units = 16
+incremental = true
 
 [profile.bench]
 debug = true

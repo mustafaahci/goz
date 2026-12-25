@@ -31,11 +31,11 @@ multiple-versions = "warn"
 
 # The Win32 layer produces and consumes raw bytes and opaque handles; every
 # interpretation of them lives in goz-core, where it is testable from fixtures
-# on any OS (see goz-winfs/src/lib.rs). Naming goz-core's only two legitimate
+# on any OS (see goz-winfs/src/lib.rs). Naming goz-core's only legitimate
 # dependents turns a goz-winfs → goz-core edge into a hard error.
 [[bans.deny]]
 crate = "goz-core"
-wrappers = ["goz-cli", "goz-daemon"]
+wrappers = ["goz-cli", "goz-daemon", "goz-gui"]
 
 [advisories]
 yanked = "deny"

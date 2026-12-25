@@ -1,12 +1,11 @@
 [package]
 name = "goz-gui"
 description = "Native Windows GUI for goz, the instant NTFS file search engine"
-version = "0.2.0"
-edition = "2024"
-rust-version = "1.94"
-license = "MIT"
-repository = "https://github.com/mustafaahci/goz-gui"
-authors = ["Mustafa Ahci"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
 publish = false
 
 [[bin]]
@@ -14,13 +13,11 @@ name = "goz-gui"
 path = "src/main.rs"
 
 [dependencies]
-# The wire protocol and the pipe trust check come straight from goz, so the GUI
-# speaks exactly what gozd speaks and never re-implements the framing.
-#
-# goz v0.7.0: Hello.features, Watch, GetConfig/SetConfig, the column flags and
-# sort keys, the content: helper and Everything 1.5's search syntax.
-goz-core = { git = "https://github.com/mustafaahci/goz", tag = "v0.7.0" }
-goz-winfs = { git = "https://github.com/mustafaahci/goz", tag = "v0.7.0" }
+# The wire protocol, the search syntax and the pipe trust check are goz's own
+# crates, so the GUI speaks exactly what gozd speaks and never re-implements
+# the framing.
+goz-core = { path = "../goz-core" }
+goz-winfs = { path = "../goz-winfs" }
 # The windows crate's own core (already built for it): `#[implement]`, for
 # the COM objects goz-gui makes itself (the preview handlers' frame and
 # stream, F1; the file operations' progress sink, F5), names it in the code
@@ -31,7 +28,7 @@ windows-core = "0.62.2"
 regex = { version = "1.12", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 # File lists (wave 4): a list's rows are searched in process with the
 # substring finder goz-core already builds.
-memchr = "2.7"
+memchr.workspace = true
 
 [dependencies.windows-sys]
 version = "0.61"
@@ -99,16 +96,10 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-[profile.release]
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
+# The workspace's lints but for `unreachable_pub`: in a crate that is only a
+# binary it asks for `pub(crate)` on about 3,000 items and guards no API.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
 
-# Quick optimized builds for testing: thin LTO and parallel codegen build in
-# a fraction of the release profile's time. `cargo build --profile fast`.
-[profile.fast]
-inherits = "release"
-lto = "thin"
-codegen-units = 16
-incremental = true
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
