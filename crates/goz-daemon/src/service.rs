@@ -313,6 +313,26 @@ fn set_failure_actions(service: &windows_service::service::Service) -> Result<()
     Ok(())
 }
 
+/// Sets up crash recovery for the running service if it has none: goz's
+/// installer registers the service through Windows Installer, which cannot.
+/// What an administrator chose, "Take No Action" included, stays.
+fn ensure_failure_actions() -> Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    // START: the SCM asks for it before it takes a restart as an action.
+    let service = manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+    )?;
+    if has_failure_actions(&service.get_failure_actions()?) {
+        return Ok(());
+    }
+    set_failure_actions(&service)
+}
+
+fn has_failure_actions(configured: &ServiceFailureActions) -> bool {
+    configured.actions.as_ref().is_some_and(|a| !a.is_empty())
+}
+
 /// Starts the service unless it is already running/starting.
 fn start_if_stopped(service: &windows_service::service::Service) -> Result<()> {
     let already_up = service
@@ -462,6 +482,9 @@ fn run_service() -> Result<()> {
                 0,
                 Duration::default(),
             ))?;
+            if let Err(e) = ensure_failure_actions() {
+                tracing::warn!(error = %format!("{e:#}"), "crash recovery could not be set up");
+            }
         }
         Err(msg) => {
             tracing::error!(reason = %msg, "goz service failed to start");
@@ -638,14 +661,40 @@ impl std::io::Write for FileWriter {
 #[cfg(test)]
 mod tests {
     use super::{
-        PENDING_HEARTBEAT, PENDING_WAIT_HINT, copy_binary, install_path, retired_path, same_file,
-        service_exit_code, staged_path, stop_pending, wait_for_engine,
+        PENDING_HEARTBEAT, PENDING_WAIT_HINT, copy_binary, has_failure_actions, install_path,
+        retired_path, same_file, service_exit_code, staged_path, stop_pending, wait_for_engine,
     };
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
-    use windows_service::service::{ServiceControlAccept, ServiceExitCode, ServiceState};
+    use windows_service::service::{
+        ServiceAction, ServiceActionType, ServiceControlAccept, ServiceExitCode,
+        ServiceFailureActions, ServiceFailureResetPeriod, ServiceState,
+    };
+
+    #[test]
+    fn chosen_failure_actions_are_kept() {
+        let configured = |actions: Option<Vec<ServiceActionType>>| ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::Never,
+            reboot_msg: None,
+            command: None,
+            actions: actions.map(|types| {
+                types
+                    .into_iter()
+                    .map(|action_type| ServiceAction {
+                        action_type,
+                        delay: Duration::ZERO,
+                    })
+                    .collect()
+            }),
+        };
+        assert!(!has_failure_actions(&configured(None)));
+        assert!(!has_failure_actions(&configured(Some(vec![]))));
+        // What services.msc writes for "Take No Action".
+        let none = vec![ServiceActionType::None; 3];
+        assert!(has_failure_actions(&configured(Some(none))));
+    }
 
     /// A fresh folder under the temp folder, removed on drop.
     struct Scratch(std::path::PathBuf);
