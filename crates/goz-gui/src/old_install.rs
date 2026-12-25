@@ -73,9 +73,15 @@ fn is_installed_copy() -> bool {
         .is_ok_and(|exe| is_same_path(&exe, &program_files.join("goz").join("goz-gui.exe")))
 }
 
-/// Whether two paths are the same but for the case of ASCII letters.
+/// Whether two paths name the same file, however each is written: Windows
+/// gives a program the path it was started with, which may have short names
+/// (`C:\Users\ANNABE~1`), and a shortcut's target with the long ones.
 pub fn is_same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b)
+        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
 }
 
 /// Starts the removal of the user's own `product` and does not wait for it:
@@ -109,5 +115,15 @@ mod tests {
             Path::new(r"c:\program files\GOZ\goz-gui.exe")
         ));
         assert!(!is_same_path(a, Path::new(r"C:\Program Files\goz\goz.exe")));
+    }
+
+    #[test]
+    fn a_file_written_two_ways_is_the_same() {
+        let exe = std::env::current_exe().unwrap();
+        let folder = exe.parent().unwrap();
+        let other = folder.join(".").join(exe.file_name().unwrap());
+        assert_ne!(exe.as_os_str(), other.as_os_str());
+        assert!(is_same_path(&exe, &other));
+        assert!(!is_same_path(&exe, folder));
     }
 }

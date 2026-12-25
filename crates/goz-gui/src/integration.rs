@@ -380,9 +380,9 @@ pub fn repoint(old: &Path) {
 
 /// Whether command line `cmd`, one of those above, starts `exe`.
 fn starts(cmd: &str, exe: &Path) -> bool {
-    let quoted = format!("\"{}\"", exe.display());
-    cmd.get(..quoted.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(&quoted))
+    cmd.strip_prefix('"')
+        .and_then(|rest| rest.split_once('"'))
+        .is_some_and(|(started, _)| is_same_path(Path::new(started), exe))
 }
 
 /// Whether goz's installer put goz-gui in every user's Start menu. That
@@ -572,6 +572,10 @@ mod tests {
         assert!(!starts(r#""C:\Users\Ü\goz-gui.exe.bak" -startup"#, exe));
         assert!(!starts(r"C:\Users\Ü\goz-gui.exe -startup", exe));
         assert!(!starts("", exe));
+        // The same file, written another way.
+        let exe = std::env::current_exe().unwrap();
+        let other = exe.with_file_name(".").join(exe.file_name().unwrap());
+        assert!(starts(&format!("\"{}\" -startup", other.display()), &exe));
     }
 
     #[test]
