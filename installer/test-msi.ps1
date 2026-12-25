@@ -118,11 +118,11 @@ function Test-Installed([string] $Version) {
         Test-That 'it restarts after a crash' (Wait-Until {
                 ((sc.exe qfailure goz) -join "`n") -match 'RESTART' })
     }
-    Test-That 'the folder is on the PATH once' ((Get-MachinePath).Count -eq 1)
+    Test-That 'the folder is on the PATH once' (@(Get-MachinePath).Count -eq 1)
     Test-That "goz-gui is in every user's Start menu" (Test-Path $menuLink)
     $apps = @(Get-Installed 'goz')
     Test-That "Settings lists goz $Version alone" (
-        $apps.Count -eq 1 -and $apps[0].DisplayVersion -eq $Version) ($apps.DisplayVersion -join ', ')
+        $apps.Count -eq 1 -and $apps[0].DisplayVersion -eq $Version) (($apps | ForEach-Object { $_.DisplayVersion }) -join ', ')
     $answer = Wait-Until {
         & (Join-Path $folder 'goz.exe') -n 1 gozd.exe *> $null
         $LASTEXITCODE -eq 0
@@ -146,7 +146,7 @@ Test-That 'gozd.exe install worked' ($LASTEXITCODE -eq 0)
 if (-not (Test-Path $runKey)) { New-Item -Path $runKey | Out-Null }
 Set-ItemProperty $runKey 'goz-gui' "`"$oldGui`" -startup"
 Start-Process $oldGui
-Test-That 'the old goz-gui runs' (Wait-Until { (Get-GuiFrom $oldGui).Count -gt 0 })
+Test-That 'the old goz-gui runs' (Wait-Until { @(Get-GuiFrom $oldGui).Count -gt 0 })
 Start-Sleep -Seconds 3
 
 Write-Host 'Install'
@@ -155,13 +155,13 @@ Test-Installed (Get-MsiVersion $Msi)
 
 Write-Host 'The first start of the installed goz-gui'
 Start-Process $gui
-Test-That 'the old goz-gui ended' (Wait-Until { (Get-GuiFrom $oldGui).Count -eq 0 })
+Test-That 'the old goz-gui ended' (Wait-Until { @(Get-GuiFrom $oldGui).Count -eq 0 })
 Test-That 'the old goz-gui is uninstalled' (Wait-Until {
-        (Get-Installed 'goz-gui').Count -eq 0 -and -not (Test-Path $oldFolder) })
+        @(Get-Installed 'goz-gui').Count -eq 0 -and -not (Test-Path $oldFolder) })
 Test-That 'its Start menu shortcut is gone' (-not (Test-Path $oldMenuLink))
 $run = (Get-ItemProperty $runKey).'goz-gui'
 Test-That 'Windows starts the installed one' ($run -eq "`"$gui`" -startup") $run
-Test-That 'the installed goz-gui runs' ((Get-GuiFrom $gui).Count -gt 0)
+Test-That 'the installed goz-gui runs' (@(Get-GuiFrom $gui).Count -gt 0)
 
 Write-Host 'Upgrade, with goz-gui running'
 Invoke-Msi 'upgrade' '/i' $NextMsi
@@ -172,9 +172,9 @@ Get-Process goz-gui -ErrorAction SilentlyContinue | Stop-Process -Force
 Invoke-Msi 'uninstall' '/x' $NextMsi
 Test-That 'the service is gone' ($null -eq (Get-Service goz -ErrorAction SilentlyContinue))
 Test-That 'the folder is gone' (-not (Test-Path $folder))
-Test-That 'the PATH entry is gone' ((Get-MachinePath).Count -eq 0)
+Test-That 'the PATH entry is gone' (@(Get-MachinePath).Count -eq 0)
 Test-That 'the Start menu shortcut is gone' (-not (Test-Path $menuLink))
-Test-That 'Settings no longer lists goz' ((Get-Installed 'goz').Count -eq 0)
+Test-That 'Settings no longer lists goz' (@(Get-Installed 'goz').Count -eq 0)
 Remove-ItemProperty $runKey 'goz-gui' -ErrorAction SilentlyContinue
 
 if ($script:failed) { throw "$($script:failed) checks failed; Windows Installer's logs are in $LogDir" }
