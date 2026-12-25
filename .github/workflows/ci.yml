@@ -87,6 +87,10 @@ jobs:
   # (not test) because dev-dependencies need not honor the MSRV.
   msrv:
     runs-on: windows-latest
+    env:
+      # rust-toolchain.toml asks for stable and outranks the default toolchain
+      # the action sets; this variable outranks the file.
+      RUSTUP_TOOLCHAIN: 1.94.0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
