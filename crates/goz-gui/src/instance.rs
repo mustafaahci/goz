@@ -13,13 +13,16 @@
 //! another class, titled with the key, through which Exit in any of them
 //! closes them all, as Everything's Exit ends every window.
 
+use std::path::Path;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_MESSAGE, WM_APP, WM_COPYDATA};
 
+use crate::old_install::is_same_path;
 use crate::win::class::{self, Class, Create};
-use crate::win::process::NamedMutex;
+use crate::win::process::{NamedMutex, Process};
 use crate::win::{self, Msg, parcel};
 
 /// The message-only windows' class.
@@ -190,6 +193,42 @@ pub fn exit_others(key: &str, own: HWND, discard: bool) -> Vec<u32> {
         after = found;
     }
     asked
+}
+
+/// Asks every goz-gui that runs from `exe` to end, whatever its instance,
+/// and waits up to `ms` for them all; whether none is left. One that runs
+/// as an administrator cannot be asked, and stays.
+pub fn end_all_of(exe: &Path, ms: u32) -> bool {
+    let mut asked = Vec::new();
+    let mut refused = false;
+    let mut after: HWND = core::ptr::null_mut();
+    // At most as many as there could be windows: the loop always ends.
+    for _ in 0..4096 {
+        let found = win::find_child(HWND_MESSAGE, after, Some(WINDOW_CLASS), None);
+        if found.is_null() {
+            break;
+        }
+        after = found;
+        let pid = win::process_of(found);
+        if pid == std::process::id()
+            || !Process::image_path(pid).is_some_and(|path| is_same_path(&path, exe))
+        {
+            continue;
+        }
+        // Opened before it is asked, so the wait is for this process.
+        let process = Process::open(pid);
+        if win::post_app_to_other_process(found, WM_EXIT_REQUEST, 0, 0) {
+            asked.extend(process);
+        } else {
+            refused |= process.is_some_and(|p| !p.wait(0));
+        }
+    }
+    let end = Instant::now() + Duration::from_millis(u64::from(ms));
+    !refused
+        && asked.iter().all(|process| {
+            let left = end.saturating_duration_since(Instant::now());
+            process.wait(left.as_millis() as u32)
+        })
 }
 
 fn window_proc(m: &Msg, main: HWND, post: u32) -> isize {

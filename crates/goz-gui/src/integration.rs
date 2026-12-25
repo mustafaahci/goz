@@ -10,12 +10,14 @@
 //! `<dir>\Desktop`, so a test never touches the real ones.
 
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs};
+use windows_sys::Win32::UI::Shell::{FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs};
 use windows_sys::core::GUID;
 
+use crate::old_install::is_same_path;
+use crate::win::com::Apartment;
 use crate::win::reg::{self, Hive};
 use crate::win::shell::{self, ShellLink};
 
@@ -344,6 +346,53 @@ fn write_link(exe: &std::path::Path, link: &std::path::Path) -> windows::core::R
     shell_link.save(&link.to_string_lossy())
 }
 
+/// Points what is turned on in Options > General and still starts `old` at
+/// this exe instead. What starts another program, or another copy of
+/// goz-gui, stays as it is.
+pub fn repoint(old: &Path) {
+    let starts_old =
+        |key: &str, value: Option<&str>| get(key, value).is_some_and(|cmd| starts(&cmd, old));
+    if starts_old(&run_key(), Some(RUN_VALUE)) {
+        set_starts_with_windows(true);
+    }
+    if starts_old(&format!(r"{}\command", verb_keys()[0].0), None) {
+        set_folder_item(true);
+    }
+    if has_url_protocol() && starts_old(&format!(r"{}\shell\open\command", protocol_key()), None) {
+        set_url_protocol(true);
+    }
+    if has_efu_association() && starts_old(&format!(r"{}\shell\open\command", efu_prog_key()), None)
+    {
+        set_efu_association(true);
+    }
+    // The old installer takes its own Start menu shortcut away. Shortcuts
+    // are read and written with COM, which the thread keeps.
+    let _com = Apartment::sta();
+    let desktop = shortcut_path(Shortcut::Desktop).filter(|path| path.is_file());
+    let target = desktop.and_then(|path| {
+        let link: Vec<u16> = path.as_os_str().encode_wide().collect();
+        crate::shell::link_target(&link)
+    });
+    if target.is_some_and(|t| is_same_path(Path::new(&OsString::from_wide(&t)), old)) {
+        set_shortcut(Shortcut::Desktop, true);
+    }
+}
+
+/// Whether command line `cmd`, one of those above, starts `exe`.
+fn starts(cmd: &str, exe: &Path) -> bool {
+    let quoted = format!("\"{}\"", exe.display());
+    cmd.get(..quoted.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(&quoted))
+}
+
+/// Whether goz's installer put goz-gui in every user's Start menu. That
+/// shortcut is the installer's to remove, and needs an administrator.
+pub fn is_in_every_start_menu() -> bool {
+    hook(SHORTCUT_DIR_VAR).is_none()
+        && known_folder(&FOLDERID_CommonPrograms)
+            .is_some_and(|folder| folder.join(SHORTCUT_NAME).is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -455,6 +504,74 @@ mod tests {
         assert!(dir.join("Programs").is_dir() && dir.join("Desktop").is_dir());
         set_hook(SHORTCUT_DIR_VAR, None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Under a throwaway key and folder, as above.
+    #[test]
+    fn what_starts_the_old_copy_is_pointed_at_this_one() {
+        let _com = Apartment::sta();
+        let root = format!(r"Software\goz-gui-repoint-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("goz-gui-repoint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_hook(REG_ROOT_VAR, Some(&root));
+        set_hook(SHORTCUT_DIR_VAR, Some(&dir.to_string_lossy()));
+        let old = dir.join("Old").join("goz-gui.exe");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "").unwrap();
+        let command = |args: &str| format!("\"{}\" {args}", old.display());
+        let verb = format!(r"{}\command", verb_keys()[2].0);
+        let url = format!(r"{}\shell\open\command", protocol_key());
+
+        // Nothing is on: nothing is turned on.
+        repoint(&old);
+        assert!(!starts_with_windows() && !has_folder_item() && !has_url_protocol());
+        assert!(!has_efu_association() && !has_shortcut(Shortcut::Desktop));
+
+        // All on, and all the old copy's.
+        assert!(set_starts_with_windows(true) && set_folder_item(true));
+        assert!(set_url_protocol(true) && set_efu_association(true));
+        assert!(set(&run_key(), Some(RUN_VALUE), &command("-startup")));
+        for (key, arg) in verb_keys() {
+            let cmd = command(&format!("-path \"{arg}\""));
+            assert!(set(&format!(r"{key}\command"), None, &cmd));
+        }
+        assert!(set(&url, None, &command("-url \"%1\"")));
+        let efu = format!(r"{}\shell\open\command", efu_prog_key());
+        assert!(set(&efu, None, &command("-filelist \"%1\"")));
+        let desktop = shortcut_path(Shortcut::Desktop).unwrap();
+        std::fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        write_link(&old, &desktop).unwrap();
+        repoint(&old);
+        let run = get(&run_key(), Some(RUN_VALUE));
+        assert_eq!(run, startup_command());
+        assert_eq!(get(&verb, None), verb_command("%1"));
+        assert_eq!(get(&url, None), url_command());
+        assert_eq!(get(&efu, None), efu_command());
+        let link: Vec<u16> = desktop.as_os_str().encode_wide().collect();
+        let target = OsString::from_wide(&crate::shell::link_target(&link).unwrap());
+        let exe = std::env::current_exe().unwrap();
+        assert!(is_same_path(Path::new(&target), &exe), "{target:?}");
+
+        // Another copy's stay.
+        let other = r#""D:\Tools\goz-gui.exe" -startup"#;
+        assert!(set(&run_key(), Some(RUN_VALUE), other));
+        repoint(&old);
+        assert_eq!(get(&run_key(), Some(RUN_VALUE)).as_deref(), Some(other));
+
+        delete_key_tree(&root);
+        set_hook(REG_ROOT_VAR, None);
+        set_hook(SHORTCUT_DIR_VAR, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_command_starts_the_exe_it_quotes() {
+        let exe = Path::new(r"C:\Users\Ü\goz-gui.exe");
+        assert!(starts(r#""C:\Users\Ü\goz-gui.exe" -startup"#, exe));
+        assert!(starts(r#""c:\users\Ü\GOZ-GUI.exe""#, exe));
+        assert!(!starts(r#""C:\Users\Ü\goz-gui.exe.bak" -startup"#, exe));
+        assert!(!starts(r"C:\Users\Ü\goz-gui.exe -startup", exe));
+        assert!(!starts("", exe));
     }
 
     #[test]

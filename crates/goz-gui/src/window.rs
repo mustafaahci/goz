@@ -640,6 +640,8 @@ pub fn run() -> i32 {
     if let Some(code) = datatools::before_window(&launch) {
         return code;
     }
+    // Before the instance is claimed, as an old goz-gui may hold it.
+    crate::old_install::take_over();
     // One goz-gui per data folder (and -instance name): a second start
     // hands its command line over and ends, unless it is to be a window of
     // its own: File > New Window's (`-new-window`, see `window/newwin.rs`),

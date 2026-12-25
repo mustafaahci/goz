@@ -202,6 +202,7 @@ pub mod lv;
 pub mod menu;
 pub mod menubar;
 pub mod msg;
+pub mod msi;
 pub mod parcel;
 pub mod preview;
 pub mod process;

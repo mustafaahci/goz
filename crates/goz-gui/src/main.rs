@@ -52,6 +52,7 @@ mod layout;
 mod menu;
 mod model;
 mod msgbox;
+mod old_install;
 mod options;
 mod paint;
 mod pane;

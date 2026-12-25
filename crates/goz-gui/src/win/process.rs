@@ -4,11 +4,12 @@
 //! closed when its owner drops.
 
 use core::marker::PhantomData;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_MORE_DATA, HANDLE,
@@ -29,7 +30,8 @@ use windows_sys::Win32::System::Services::{
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, CreateProcessW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess,
     GetStartupInfoW, GetThreadId, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-    PROCESS_SYNCHRONIZE, ReleaseMutex, STARTF_USESHOWWINDOW, STARTUPINFOW, Sleep,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, ReleaseMutex, STARTF_USESHOWWINDOW, STARTUPINFOW, Sleep,
     WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -219,6 +221,32 @@ impl Process {
         }
         // SAFETY: the handle just opened, owned by nothing else.
         Some(Process(unsafe { OwnedHandle::from_raw_handle(h) }))
+    }
+
+    /// The path of the program process `pid` runs; `None` for one gone
+    /// already (or one this process may not ask about).
+    pub fn image_path(pid: u32) -> Option<PathBuf> {
+        // SAFETY: no pointers.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        // SAFETY: the handle just opened, owned by nothing else.
+        let process = Process(unsafe { OwnedHandle::from_raw_handle(h) });
+        // The longest path Windows has.
+        let mut path = vec![0u16; 32_768];
+        let mut len = path.len() as u32;
+        // SAFETY: the handle this owns, and a buffer whose size is passed;
+        // the length written comes back in `len`.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                process.handle(),
+                PROCESS_NAME_WIN32,
+                path.as_mut_ptr(),
+                &mut len,
+            )
+        } != 0;
+        ok.then(|| PathBuf::from(OsString::from_wide(&path[..len as usize])))
     }
 
     fn handle(&self) -> HANDLE {

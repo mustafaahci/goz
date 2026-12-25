@@ -6,13 +6,14 @@
 //! startup", "Show Search Everything folder context menu item", "Start
 //! menu shortcut", "Desktop shortcut", "es: URL protocol") and ids. Each
 //! box shows what is there now, not a setting: another program, or a copy
-//! of goz-gui elsewhere, may have changed it.
+//! of goz-gui elsewhere, may have changed it. The Start menu shortcut
+//! goz's installer makes is every user's, so its box is only shown then.
 
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::integration::{self, Shortcut};
 use crate::options::{
-    Page, Rows, checked, combo_value, fill_combo, order, select_combo, set_check,
+    Page, Rows, checked, combo_value, enable, fill_combo, order, select_combo, set_check,
 };
 use crate::text::Lang;
 use crate::window::App;
@@ -84,6 +85,12 @@ const ITEMS: [Item; 6] = [
     },
 ];
 
+/// Whether the box is only shown: goz's installer put the shortcut there
+/// for every user.
+fn is_fixed(id: u16) -> bool {
+    id == START_MENU && integration::is_in_every_start_menu()
+}
+
 impl Page for General {
     fn name(&self) -> &'static str {
         "General"
@@ -109,7 +116,9 @@ impl Page for General {
     fn fill(&self, app: &App, page: HWND) {
         fill_combo(page, LANGUAGE, &languages(), app.language());
         for item in &ITEMS {
-            set_check(page, item.id, (item.has)());
+            let fixed = is_fixed(item.id);
+            set_check(page, item.id, fixed || (item.has)());
+            enable(page, item.id, !fixed);
         }
     }
 
@@ -118,6 +127,9 @@ impl Page for General {
     fn apply(&self, app: &App, page: HWND, problems: &mut Vec<String>) {
         app.set_language(combo_value(page, LANGUAGE, &languages()));
         for item in &ITEMS {
+            if is_fixed(item.id) {
+                continue;
+            }
             let on = checked(page, item.id);
             if on != (item.has)() && !(item.set)(on) {
                 problems.push(crate::text::tr(item.failed).into());
@@ -129,7 +141,7 @@ impl Page for General {
     fn defaults(&self, page: HWND) {
         select_combo(page, LANGUAGE, &languages(), Lang::System);
         for item in &ITEMS {
-            set_check(page, item.id, false);
+            set_check(page, item.id, is_fixed(item.id));
         }
     }
 }

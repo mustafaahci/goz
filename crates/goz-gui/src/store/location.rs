@@ -76,6 +76,11 @@ fn portable(ini: &[u8]) -> bool {
     Ini::parse(ini).is_ok_and(|ini| ini.get("app_data").map(str::trim) == Some("0"))
 }
 
+/// Whether a goz-gui in `folder` keeps its files there (rule 2).
+pub fn is_portable(folder: &Path) -> bool {
+    std::fs::read(folder.join(SETTINGS_FILE)).is_ok_and(|ini| portable(&ini))
+}
+
 /// The data folder by the rules above, from what they look at.
 fn choose(
     variable: Option<OsString>,
