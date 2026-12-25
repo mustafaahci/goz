@@ -1,0 +1,83 @@
+name: Installer
+
+# Installs goz's MSI over what 0.8.0 left, upgrades it and uninstalls it on a
+# throwaway runner (installer/test-msi.ps1). Apart from CI, as it needs release
+# builds: it runs when something the package holds or relies on changes.
+on:
+  push:
+    paths: &paths
+      - "installer/**"
+      - "crates/goz-daemon/src/service.rs"
+      - "crates/goz-gui/src/old_install.rs"
+      - "crates/goz-gui/src/instance.rs"
+      - "crates/goz-gui/src/integration.rs"
+      - "crates/goz-winfs/src/install.rs"
+      - ".github/workflows/installer.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  WIX_VERSION: 5.0.2
+  # The last release with a per-user MSI for goz-gui.
+  OLD_TAG: v0.8.0
+
+jobs:
+  msi:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build goz and gozd
+        run: cargo build --release --locked
+
+      - name: Build goz-gui
+        run: cargo build --profile release-gui --locked -p goz-gui
+
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tools = Join-Path $env:RUNNER_TEMP 'wix'
+          dotnet tool install wix --version $env:WIX_VERSION --tool-path $tools
+          & "$tools\wix.exe" extension add -g "WixToolset.UI.wixext/$env:WIX_VERSION"
+          Add-Content -Path $env:GITHUB_PATH -Value $tools
+
+      # The same binaries twice, the second as a later version.
+      - name: Build the packages
+        shell: pwsh
+        run: |
+          ./installer/build-msi.ps1 -OutDir dist -Validate
+          ./installer/build-msi.ps1 -OutDir dist -Version 99.0.0
+
+      - name: Get the old release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release download $env:OLD_TAG --dir old --pattern "goz-gui-$env:OLD_TAG-x64.msi" `
+            --pattern "goz-$env:OLD_TAG-windows-x86_64.zip"
+          Expand-Archive "old/goz-$env:OLD_TAG-windows-x86_64.zip" old/goz
+
+      - name: Install, upgrade and uninstall
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem dist -Filter 'goz-v*-x64.msi' | Where-Object Name -NotLike '*99.0.0*'
+          ./installer/test-msi.ps1 -Msi $msi.FullName -NextMsi dist/goz-v99.0.0-x64.msi `
+            -OldGuiMsi "old/goz-gui-$env:OLD_TAG-x64.msi" -OldGozd old/goz/gozd.exe `
+            -LogDir msi-logs -ThisMachineIsDisposable
+
+      - name: Keep Windows Installer's logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msi-logs
+          path: msi-logs
