@@ -122,6 +122,9 @@
                       Arguments="run --service" Vital="yes" />
       <ServiceControl Id="GozServiceControl" Name="goz" Start="install" Stop="both"
                       Remove="uninstall" Wait="yes" />
+      <!-- Windows Installer removes only the folders it made, and `gozd.exe
+           install` may have made this one. Only once it is empty. -->
+      <RemoveFolder Id="RemoveGozFolder" Directory="GozFolder" On="uninstall" />
     </Component>
 
     <Component Id="Cli" Directory="GozFolder">

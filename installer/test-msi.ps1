@@ -16,7 +16,8 @@ installed, set to start with Windows and running, and the service set up by
 2. starts the installed goz-gui, and checks that the per-user one is gone and
    that Windows starts the new one,
 3. upgrades to -NextMsi with the service and goz-gui running,
-4. uninstalls, and checks that nothing is left.
+4. uninstalls, and checks that nothing is left,
+5. installs and uninstalls once more, now on a machine without goz.
 
 .EXAMPLE
 ./installer/test-msi.ps1 -Msi dist/goz-v0.9.0-x64.msi -NextMsi dist/goz-v99.0.0-x64.msi `
@@ -130,6 +131,15 @@ function Test-Installed([string] $Version) {
     Test-That 'goz.exe gets an answer from the service' $answer
 }
 
+function Test-Uninstalled {
+    Test-That 'the service is gone' ($null -eq (Get-Service goz -ErrorAction SilentlyContinue))
+    $left = @(Get-ChildItem $folder -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Test-That 'the folder is gone' (-not (Test-Path $folder)) "(in it: $($left -join ', '))"
+    Test-That 'the PATH entry is gone' (@(Get-MachinePath).Count -eq 0)
+    Test-That 'the Start menu shortcut is gone' (-not (Test-Path $menuLink))
+    Test-That 'Settings no longer lists goz' (@(Get-Installed 'goz').Count -eq 0)
+}
+
 function Get-MsiVersion([string] $Path) {
     [regex]::Match([IO.Path]::GetFileName($Path), '\d+\.\d+\.\d+').Value
 }
@@ -170,12 +180,14 @@ Test-Installed (Get-MsiVersion $NextMsi)
 Write-Host 'Uninstall'
 Get-Process goz-gui -ErrorAction SilentlyContinue | Stop-Process -Force
 Invoke-Msi 'uninstall' '/x' $NextMsi
-Test-That 'the service is gone' ($null -eq (Get-Service goz -ErrorAction SilentlyContinue))
-Test-That 'the folder is gone' (-not (Test-Path $folder))
-Test-That 'the PATH entry is gone' (@(Get-MachinePath).Count -eq 0)
-Test-That 'the Start menu shortcut is gone' (-not (Test-Path $menuLink))
-Test-That 'Settings no longer lists goz' (@(Get-Installed 'goz').Count -eq 0)
+Test-Uninstalled
 Remove-ItemProperty $runKey 'goz-gui' -ErrorAction SilentlyContinue
+
+Write-Host 'Install and uninstall without an older goz'
+Invoke-Msi 'fresh-install' '/i' $Msi
+Test-Installed (Get-MsiVersion $Msi)
+Invoke-Msi 'fresh-uninstall' '/x' $Msi
+Test-Uninstalled
 
 if ($script:failed) { throw "$($script:failed) checks failed; Windows Installer's logs are in $LogDir" }
 Write-Host 'All checks passed'
