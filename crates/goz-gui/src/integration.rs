@@ -441,11 +441,13 @@ mod tests {
             );
             let path = shortcut_path(which).unwrap();
             assert!(path.starts_with(&dir) && path.ends_with(SHORTCUT_NAME));
-            // It is a real shortcut to this exe.
+            // It is a real shortcut to this exe. The shell writes the drive
+            // letter in upper case, whatever case the exe was started with.
             let w: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
             let target = crate::shell::link_target(&w).map(|t| String::from_utf16_lossy(&t));
             let exe = std::env::current_exe().unwrap();
-            assert_eq!(target.as_deref(), Some(&*exe.to_string_lossy()));
+            let (target, exe) = (target.unwrap_or_default(), exe.to_string_lossy());
+            assert!(target.eq_ignore_ascii_case(&exe), "{target} is not {exe}");
             assert!(set_shortcut(which, false) && !has_shortcut(which));
             // Deleting one that is gone is fine.
             assert!(set_shortcut(which, false));
