@@ -1,0 +1,286 @@
+//! The bookmark dialogs:
+//!
+//! - the bookmark editor (Bookmarks > Add to Bookmarks..., and New... and
+//!   Edit... in Organize): a name, a search, and the options goz-gui has;
+//! - Find Bookmark... (Ctrl+B): pick one from a filtered list;
+//! - Organize Bookmarks... (Ctrl+Shift+B, Ctrl+Shift+O): the folders as a
+//!   tree, what the chosen one holds, and the changes, each made at once;
+//! - the small ones Organize asks with: a folder's name, a folder to move
+//!   to.
+//!
+//! The dialogs read the bookmarks from, and change them through, a [`Host`]
+//! (the window), which writes the file.
+
+use std::sync::Arc;
+
+mod edit;
+mod find;
+mod organize;
+mod pick;
+
+pub use edit::edit;
+pub use find::{Chosen, find};
+pub use organize::organize;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows_sys::Win32::UI::Controls::{
+    TVE_EXPAND, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVITEMEXW,
+};
+use windows_sys::Win32::UI::Shell::{SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, WM_APP,
+};
+
+use crate::bookmarks::ops::Op;
+use crate::bookmarks::tree::{Item, TOP, Tree};
+use crate::bookmarks::{Bookmarks, FolderPath, Settings, within};
+use crate::msgbox;
+use crate::win::imagelist::SystemList;
+use crate::win::{self, dlg, tv};
+
+/// Posted to an open Find or Organize dialog when the bookmarks changed
+/// (another goz-gui's, read before a write): it shows them again.
+pub const WM_REFRESH: u32 = WM_APP + 60;
+
+/// What the dialogs ask of the window that keeps the bookmarks.
+pub trait Host {
+    /// The bookmarks now (shared, not copied), and how many times they
+    /// have changed.
+    fn bookmarks(&self) -> (Arc<Bookmarks>, u64);
+    /// Makes a change; the file is written at once. False when it changed
+    /// nothing.
+    fn change(&self, op: Op) -> bool;
+    /// Puts `text` on the clipboard; false when the clipboard was busy.
+    fn copy(&self, text: &str) -> bool;
+    /// The options a new bookmark starts with: the window's, where the
+    /// `bookmark_remember_*` settings keep them.
+    fn new_settings(&self) -> Settings;
+    /// `dlg` shows the bookmarks (null: it closed), to be told of changes
+    /// with [`WM_REFRESH`].
+    fn showing(&self, dlg: HWND);
+}
+
+fn enable(dlg: HWND, id: u16, on: bool) {
+    let h = dlg::item(dlg, id);
+    if !h.is_null() {
+        win::enable(h, on);
+    }
+}
+
+fn message(owner: HWND, title: &str, text: &str, style: u32) -> i32 {
+    msgbox::show(owner, text, title, style)
+}
+
+/// Tells the user something went wrong with the bookmarks.
+pub fn warn(owner: HWND, text: &str) {
+    message(owner, "Bookmarks", text, MB_OK | MB_ICONWARNING);
+}
+
+fn inform(owner: HWND, title: &str, text: &str) {
+    message(owner, title, text, MB_OK | MB_ICONINFORMATION);
+}
+
+/// Asks before something that cannot be undone; No is the default.
+fn ask(owner: HWND, title: &str, text: &str) -> bool {
+    message(
+        owner,
+        title,
+        text,
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+    ) == IDYES
+}
+
+/// The shell's small icons the lists and trees show: a folder's, and a
+/// plain file's for a bookmark (Everything's bookmark icon is a page too).
+#[derive(Clone, Copy)]
+struct Icons {
+    /// The system's small image list (`None` if the shell could not say).
+    list: Option<SystemList>,
+    folder: i32,
+    bookmark: i32,
+}
+
+fn icons() -> Icons {
+    let lookup = |name: &str, attributes: u32| {
+        // An attribute-only lookup by name (no file is read).
+        let name: Vec<u16> = name.encode_utf16().collect();
+        win::icon::sys_icon(&name, attributes, SHGFI_USEFILEATTRIBUTES | SHGFI_SMALLICON)
+    };
+    let folder = lookup("folder", FILE_ATTRIBUTE_DIRECTORY);
+    let bookmark = lookup("bookmark", FILE_ATTRIBUTE_NORMAL);
+    Icons {
+        list: folder.map(|(list, _)| list),
+        folder: folder.map_or(0, |(_, i)| i),
+        bookmark: bookmark.map_or(0, |(_, i)| i),
+    }
+}
+
+/// The name the top of the folder tree shows, as Everything's.
+const TOP_NAME: &str = "Bookmarks";
+
+/// Fills a tree view with the folders of `tree`, all open: the top as
+/// "Bookmarks", each item's lParam its node. The folders `skip` (and what
+/// is in them) are left out. Returns each node's item.
+fn fill_tree(view: HWND, tree: &Tree, skip: &[FolderPath], icons: Icons) -> Vec<(usize, tv::Item)> {
+    tv::delete_all(view);
+    let mut made = Vec::new();
+    let insert = |parent: Option<tv::Item>, text: &str, node: usize| -> Option<tv::Item> {
+        let item = TVITEMEXW {
+            mask: TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
+            iImage: icons.folder,
+            iSelectedImage: icons.folder,
+            lParam: node as LPARAM,
+            ..Default::default()
+        };
+        tv::insert(view, parent, tv::After::Last, item, Some(text))
+    };
+    let Some(top) = insert(None, crate::text::tr(TOP_NAME), TOP) else {
+        return made;
+    };
+    made.push((TOP, top));
+    // Each folder after its parent, depth first: a parent is made first.
+    for (f, _) in tree.folders_below(TOP) {
+        let path = &tree.nodes[f].path;
+        if skip.iter().any(|s| within(path, s)) {
+            continue;
+        }
+        let parent_path = &path[..path.len() - 1];
+        let parent = tree.find(parent_path).unwrap_or(TOP);
+        let Some(&(_, at)) = made.iter().find(|(n, _)| *n == parent) else {
+            continue;
+        };
+        if let Some(h) = insert(Some(at), tree.nodes[f].name(), f) {
+            made.push((f, h));
+        }
+    }
+    for &(_, h) in &made {
+        tv::expand(h, TVE_EXPAND);
+    }
+    made
+}
+
+/// Selects `node`'s item in a tree view `fill_tree` filled.
+fn tree_select(made: &[(usize, tv::Item)], node: usize) {
+    if let Some(&(_, h)) = made.iter().find(|(n, _)| *n == node) {
+        tv::select(h.tree(), tv::Select::Caret, Some(h));
+        tv::ensure_visible(h);
+    }
+}
+
+/// The node of the tree view's selected item.
+fn tree_selected(view: HWND) -> Option<usize> {
+    let h = tv::selection(view)?;
+    // An item the tree would not read reads as 0, the top.
+    let param = tv::item_param(h).unwrap_or(0);
+    usize::try_from(param).ok()
+}
+
+/// A name for a new folder in `node` that none there has: `New Folder`,
+/// else `New Folder (2)`, … (Everything's).
+fn unique_name(tree: &Tree, node: usize, base: &str) -> String {
+    let taken = |name: &str| sibling_named(tree, node, name).is_some();
+    if !taken(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base} ({n})"))
+        .find(|name| !taken(name))
+        .unwrap_or_default()
+}
+
+/// The folder of `node` named `name` (regardless of case).
+fn sibling_named(tree: &Tree, node: usize, name: &str) -> Option<usize> {
+    tree.nodes[node].items.iter().find_map(|&i| match i {
+        Item::Folder(f) if crate::bookmarks::same_name(tree.nodes[f].name(), name) => Some(f),
+        _ => None,
+    })
+}
+
+/// Asks whether to delete `items` of `list` (bookmarks, or folders with
+/// everything in them), as Organize Bookmarks' Delete does, and deletes
+/// them: the Bookmarks pane's Delete. True when they went.
+pub fn delete(owner: HWND, host: &dyn Host, list: &Bookmarks, items: &[Item]) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let tree = Tree::build(list);
+    let targets = items
+        .iter()
+        .map(|&i| crate::bookmarks::ops::Target::of(list, &tree, i))
+        .collect();
+    let (title, question) = organize::delete_question(list, &tree, items);
+    ask(owner, title, &question) && host.change(Op::Delete(targets))
+}
+
+/// Asks for a new name for the folder of `list` at `path`, as Organize
+/// Bookmarks' Edit... does, and renames it: the Bookmarks pane's Edit... on
+/// a folder. True when it was renamed.
+pub fn rename_folder(
+    owner: HWND,
+    host: &dyn Host,
+    list: &Bookmarks,
+    path: &[String],
+    look: crate::dialog::Look,
+) -> bool {
+    let tree = Tree::build(list);
+    let (Some(node), Some((old, parent))) = (tree.find(path), path.split_last()) else {
+        return false;
+    };
+    let parent_node = tree.find(parent).unwrap_or(TOP);
+    let problem = |name: &str| folder_name_problem(&tree, parent_node, name, Some(node));
+    let Some(name) = pick::folder_name(owner, "Rename Folder", old, &problem, look) else {
+        return false;
+    };
+    &name != old
+        && host.change(Op::Rename {
+            folder: path.to_vec(),
+            name,
+        })
+}
+
+/// Why `name` cannot be a folder's name in `node` (for a rename, `own` is
+/// the folder renamed): `None` when it can.
+fn folder_name_problem(tree: &Tree, node: usize, name: &str, own: Option<usize>) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some("A folder needs a name.".into());
+    }
+    if name.contains('/') {
+        return Some("A folder name cannot contain /.".into());
+    }
+    match sibling_named(tree, node, name) {
+        Some(f) if Some(f) != own => {
+            Some("The specified bookmark folder name already exists.".into())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bookmarks::tree::tests::list;
+
+    #[test]
+    fn new_folder_names_and_their_problems() {
+        let l = list(&[
+            ("f", "", "New Folder"),
+            ("f", "", "New Folder (2)"),
+            ("f", "New Folder", "Inner"),
+        ]);
+        let t = Tree::build(&l);
+        assert_eq!(unique_name(&t, TOP, "New Folder"), "New Folder (3)");
+        let inner = t.find(&["New Folder".to_owned()]).expect("folder");
+        assert_eq!(unique_name(&t, inner, "New Folder"), "New Folder");
+        assert_eq!(
+            folder_name_problem(&t, TOP, "new folder", None).as_deref(),
+            Some("The specified bookmark folder name already exists.")
+        );
+        let own = t.find(&["New Folder".to_owned()]);
+        assert_eq!(folder_name_problem(&t, TOP, "NEW FOLDER", own), None);
+        assert!(folder_name_problem(&t, TOP, "a/b", None).is_some());
+        assert!(folder_name_problem(&t, TOP, "  ", None).is_some());
+        assert_eq!(folder_name_problem(&t, TOP, "Films", None), None);
+    }
+}
