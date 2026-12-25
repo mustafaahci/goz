@@ -1720,8 +1720,8 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("(none)", "（无）"),
     // gozd, the service and the connection to it.
     (
-        "The goz service is not installed. Run gozd.exe install from an elevated terminal.",
-        "goz 服务未安装。请在提升权限的终端中运行 gozd.exe install。",
+        "The goz service is not installed. Run goz's installer, or gozd.exe install from an elevated terminal.",
+        "goz 服务未安装。请运行 goz 的安装程序，或在提升权限的终端中运行 gozd.exe install。",
     ),
     ("The goz service is disabled.", "goz 服务已禁用。"),
     ("The goz service is stopped. {}", "goz 服务已停止。{}"),

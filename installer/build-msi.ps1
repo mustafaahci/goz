@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-Builds goz-gui's MSI from a release build.
+Builds goz's MSI from a release build.
 
 .DESCRIPTION
 Makes License.rtf from LICENSE for the installer's license page, then runs
-`wix build` on installer/goz-gui.wxs and writes goz-gui-v<version>-x64.msi.
+`wix build` on installer/goz.wxs and writes goz-v<version>-x64.msi.
 Prints the .msi's path.
 
 Needs WiX v5 and its UI extension, for example:
@@ -13,24 +13,25 @@ Needs WiX v5 and its UI extension, for example:
     wix extension add -g WixToolset.UI.wixext/5.0.2
 
 .EXAMPLE
+cargo build --release --locked
 cargo build --profile release-gui --locked -p goz-gui
-./crates/goz-gui/installer/build-msi.ps1 -Validate
-# target\installer\goz-gui-v0.8.0-x64.msi
+./installer/build-msi.ps1 -Validate
+# target\installer\goz-v0.9.0-x64.msi
 #>
 [CmdletBinding()]
 param(
+    # The folder with the goz.exe and gozd.exe to package.
+    [string] $BinDir = (Join-Path $PSScriptRoot '..\target\release'),
     # The goz-gui.exe to package.
-    [string] $Exe = (Join-Path $PSScriptRoot '..\..\..\target\release-gui\goz-gui.exe'),
+    [string] $GuiExe = (Join-Path $PSScriptRoot '..\target\release-gui\goz-gui.exe'),
     # Where the .msi goes (made if missing).
-    [string] $OutDir = (Join-Path $PSScriptRoot '..\..\..\target\installer'),
-    # The version; the workspace's (goz's Cargo.toml) when not given.
+    [string] $OutDir = (Join-Path $PSScriptRoot '..\target\installer'),
+    # The version; the one in Cargo.toml when not given.
     [string] $Version,
     # The wix command, or a path to wix.exe.
     [string] $Wix = 'wix',
     # The UI extension: its name in WiX's extension cache, or a path to its .dll.
     [string] $UiExtension = 'WixToolset.UI.wixext',
-    # The Start menu shortcut's System.AppUserModel.ID; none when empty.
-    [string] $AppUserModelId,
     # Also run the Windows Installer ICE validation on the .msi.
     [switch] $Validate
 )
@@ -39,12 +40,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$Exe = (Resolve-Path $Exe).Path
+$goz = (Resolve-Path (Join-Path $BinDir 'goz.exe')).Path
+$gozd = (Resolve-Path (Join-Path $BinDir 'gozd.exe')).Path
+$gui = (Resolve-Path $GuiExe).Path
 $license = Join-Path $root 'LICENSE'
-$icon = Join-Path $root 'assets\goz.ico'
+$icon = Join-Path $root 'crates\goz-gui\assets\goz.ico'
 
 if (-not $Version) {
-    $line = Select-String -Path (Join-Path $root '..\..\Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
+    $line = Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
         Select-Object -First 1
     if (-not $line) { throw 'Cargo.toml has no version line' }
     $Version = $line.Matches[0].Groups[1].Value
@@ -94,8 +97,8 @@ function ConvertTo-Rtf([string] $Source) {
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
-$msi = Join-Path $OutDir "goz-gui-v$Version-x64.msi"
-$work = Join-Path ([IO.Path]::GetTempPath()) "goz-gui-msi-$PID"
+$msi = Join-Path $OutDir "goz-v$Version-x64.msi"
+$work = Join-Path ([IO.Path]::GetTempPath()) "goz-msi-$PID"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
 try {
@@ -104,11 +107,13 @@ try {
         [Text.Encoding]::ASCII)
 
     $wixArgs = @(
-        'build', (Join-Path $PSScriptRoot 'goz-gui.wxs'),
+        'build', (Join-Path $PSScriptRoot 'goz.wxs'),
         '-arch', 'x64',
         '-ext', $UiExtension,
         '-d', "Version=$msiVersion",
-        '-d', "ExeFile=$Exe",
+        '-d', "GozdExe=$gozd",
+        '-d', "GozExe=$goz",
+        '-d', "GozGuiExe=$gui",
         '-d', "LicenseFile=$license",
         '-d', "LicenseRtf=$rtfFile",
         '-d', "IconFile=$icon",
@@ -116,14 +121,14 @@ try {
         '-pdbtype', 'none',
         '-o', $msi
     )
-    if ($AppUserModelId) { $wixArgs += @('-d', "AppUserModelId=$AppUserModelId") }
     & $Wix @wixArgs | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit code $LASTEXITCODE)" }
 
     if ($Validate) {
-        # ICE91 only warns that a per-user folder is not copied to each
-        # profile in a per-machine install, which this package never is.
-        & $Wix msi validate -sice ICE91 -intermediateFolder (Join-Path $work 'ice') $msi | Out-Host
+        # ICE43 and ICE57 take the Start menu for the user's own, which it is
+        # not in a per-machine package. ICE40 warns of REINSTALLMODE, set on
+        # purpose (see goz.wxs).
+        & $Wix msi validate -sice ICE40 -sice ICE43 -sice ICE57 -intermediateFolder (Join-Path $work 'ice') $msi | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "ICE validation failed (exit code $LASTEXITCODE)" }
     }
 } finally {

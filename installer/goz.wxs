@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  goz's Windows Installer package (WiX v5): the service, the command line
+  tool and the window in one step.
+
+  A per-machine install, so it asks for an administrator:
+  - gozd.exe, goz.exe, goz-gui.exe and LICENSE.txt in Program Files\goz
+  - gozd.exe as the "goz" service, started at once and with Windows
+  - the folder on the system PATH, so `goz` works in any terminal
+  - goz-gui.lnk in every user's Start menu
+  - an entry in Settings > Apps with the app's icon
+  - a newer package replaces an older one (MajorUpgrade)
+
+  A service that `gozd.exe install` set up has the same name and the same
+  folder: the package takes it over, and uninstalling removes it.
+
+  Up to 0.8.0 goz-gui had a package of its own, installed per user. Windows
+  Installer does not upgrade a per-user product from a per-machine package,
+  so this one has an upgrade code of its own, and goz-gui removes the old
+  one as the user when it first starts (crates/goz-gui/src/old_install.rs).
+
+  Nothing of the package's runs with the installer's rights: Windows Installer
+  itself sets up the files, the service and the PATH. A command run as SYSTEM
+  would show its console on the user's desktop, which is a known way to get a
+  SYSTEM shell.
+
+  goz-gui's data folder (%APPDATA%\goz-gui) and what each user turned on in
+  Options > General are the app's, not the package's, and are kept on
+  uninstall.
+
+  Built by installer/build-msi.ps1, which passes these variables:
+    Version     X.Y.Z (goz's version, without a pre-release suffix)
+    GozdExe, GozExe, GozGuiExe
+                the release binaries
+    LicenseFile LICENSE
+    LicenseRtf  LICENSE as RTF, for the license page (made by the script)
+    IconFile    crates\goz-gui\assets\goz.ico
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <?ifndef Version?><?error Pass -d Version=X.Y.Z ?><?endif?>
+  <?ifndef GozdExe?><?error Pass -d GozdExe=path\to\gozd.exe ?><?endif?>
+  <?ifndef GozExe?><?error Pass -d GozExe=path\to\goz.exe ?><?endif?>
+  <?ifndef GozGuiExe?><?error Pass -d GozGuiExe=path\to\goz-gui.exe ?><?endif?>
+  <?ifndef LicenseFile?><?error Pass -d LicenseFile=path\to\LICENSE ?><?endif?>
+  <?ifndef LicenseRtf?><?error Pass -d LicenseRtf=path\to\License.rtf ?><?endif?>
+  <?ifndef IconFile?><?error Pass -d IconFile=path\to\goz.ico ?><?endif?>
+
+  <!-- Fixed for good: every goz package upgrades every older one. -->
+  <?define UpgradeCode = "730C4D86-B70E-4F38-938D-A9BBEE630094" ?>
+
+  <Package Name="goz"
+           Manufacturer="Mustafa Ahci"
+           Version="$(Version)"
+           UpgradeCode="$(UpgradeCode)"
+           Scope="perMachine"
+           Language="1033"
+           Compressed="yes">
+
+    <SummaryInformation Description="goz $(Version): instant file search for NTFS" />
+
+    <!-- In the same transaction as the install, so one that fails leaves the
+         older version and its service as they were. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Always writes the files. By default an unversioned file that looks
+         changed since it was made is kept, which is what a gozd.exe replaced
+         by `gozd.exe install` looks like. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+
+    <!-- Settings > Apps -->
+    <Icon Id="goz.ico" SourceFile="$(IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="goz.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/mustafaahci/goz" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/mustafaahci/goz" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/mustafaahci/goz/releases" />
+    <Property Id="ARPCONTACT" Value="Mustafa Ahci" />
+
+    <!-- Welcome and license, then Install. It also sets ARPNOMODIFY: with
+         one feature there is nothing to modify. -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(LicenseRtf)" />
+
+    <!-- The last page offers to start goz-gui. That page is shown by the
+         user's own msiexec, not the elevated one, so goz-gui is not elevated
+         either. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start goz-gui" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="StartGui" FileRef="GozGuiExe" ExeCommand="" Impersonate="yes"
+                  Return="asyncNoWait" />
+    <UI>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="StartGui"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+
+    <!-- The id is not all capitals on purpose: that would make it a public
+         property, and the folder one to choose on the command line. The
+         service runs as SYSTEM, so its folder must be one that only
+         administrators can write. -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="GozFolder" Name="goz" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="goz" AllowAbsent="no">
+      <ComponentRef Id="Service" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="Gui" />
+      <ComponentRef Id="License" />
+    </Feature>
+
+    <Component Id="Service" Directory="GozFolder">
+      <File Id="GozdExe" Name="gozd.exe" Source="$(GozdExe)" KeyPath="yes" />
+      <!-- As `gozd.exe install` registers it (crates/goz-daemon/src/service.rs).
+           The restart after a crash, which Windows Installer cannot set up,
+           gozd sets itself as it starts. -->
+      <ServiceInstall Id="GozService" Name="goz" DisplayName="goz file index"
+                      Description="Indexes NTFS volumes (MFT + USN journal) for instant file search."
+                      Type="ownProcess" Start="auto" ErrorControl="normal"
+                      Arguments="run --service" Vital="yes" />
+      <ServiceControl Id="GozServiceControl" Name="goz" Start="install" Stop="both"
+                      Remove="uninstall" Wait="yes" />
+    </Component>
+
+    <Component Id="Cli" Directory="GozFolder">
+      <File Id="GozExe" Name="goz.exe" Source="$(GozExe)" KeyPath="yes" />
+      <Environment Id="SystemPath" Name="PATH" Value="[GozFolder]" Part="last" Action="set"
+                   System="yes" Permanent="no" />
+    </Component>
+
+    <Component Id="Gui" Directory="GozFolder">
+      <File Id="GozGuiExe" Name="goz-gui.exe" Source="$(GozGuiExe)" KeyPath="yes" />
+      <Shortcut Id="StartMenuShortcut"
+                Directory="ProgramMenuFolder"
+                Name="goz-gui"
+                Description="Search files and folders by name with goz"
+                Target="[#GozGuiExe]"
+                WorkingDirectory="GozFolder" />
+    </Component>
+
+    <Component Id="License" Directory="GozFolder">
+      <File Id="LicenseTxt" Name="LICENSE.txt" Source="$(LicenseFile)" KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

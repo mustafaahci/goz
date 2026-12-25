@@ -1380,7 +1380,7 @@ pub fn not_running_text() -> String {
     use goz_winfs::ServiceState;
     let text = match goz_winfs::service_state(goz_core::proto::SERVICE_NAME) {
         Ok(ServiceState::NotInstalled) => {
-            "The goz service is not installed. Run gozd.exe install from an elevated terminal."
+            "The goz service is not installed. Run goz's installer, or gozd.exe install from an elevated terminal."
         }
         Ok(ServiceState::Disabled) => "The goz service is disabled.",
         Ok(ServiceState::Stopped) => {

@@ -2,9 +2,9 @@ name: Release
 
 # Fires only when a version tag is pushed (e.g. `git tag v0.8.0 && git push
 # origin v0.8.0`). It guards that the tag matches Cargo.toml, then builds goz,
-# gozd and goz-gui, packages them (a zip for goz and gozd, a portable zip and a
-# per-user MSI for goz-gui) and publishes the lot as one GitHub Release with
-# their SHA-256 checksums.
+# gozd and goz-gui, packages them (an MSI with all three, a zip for goz and gozd
+# and a portable zip for goz-gui) and publishes the lot as one GitHub Release
+# with their SHA-256 checksums.
 on:
   push:
     tags:
@@ -75,7 +75,7 @@ jobs:
       # and usage guide, so the download is self-contained.
       # goz-gui-vX.Y.Z-windows-x86_64.zip: the exe with its license, readme and
       # docs/, so the readme's links work offline.
-      # goz-gui-vX.Y.Z-x64.msi: validated with the ICE suite.
+      # goz-vX.Y.Z-x64.msi: all three, validated with the ICE suite.
       # Then SHA256SUMS.txt over the three, in `sha256sum -c` format.
       - name: Package
         shell: pwsh
@@ -93,8 +93,7 @@ jobs:
             crates/goz-gui/LICENSE, `
             crates/goz-gui/README.md, `
             crates/goz-gui/docs
-          ./crates/goz-gui/installer/build-msi.ps1 -Exe target/release-gui/goz-gui.exe -OutDir dist `
-            -Version ($env:TAG -replace '^v', '') -Validate | Out-Null
+          ./installer/build-msi.ps1 -OutDir dist -Version ($env:TAG -replace '^v', '') -Validate | Out-Null
           $sums = Get-ChildItem dist -File -Filter 'goz-*' | Sort-Object Name | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant(), $_.Name
           }
@@ -125,5 +124,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/goz-*-windows-x86_64.zip
-            dist/goz-gui-*-x64.msi
+            dist/goz-v*-x64.msi
             dist/SHA256SUMS.txt
