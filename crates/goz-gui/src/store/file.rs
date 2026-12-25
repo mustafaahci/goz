@@ -263,7 +263,7 @@ pub fn write(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> io::Result<O
 /// Writes `bytes` to `path` atomically (tmp, flush, rename), with no
 /// backup and no step tried again: a dialog's export to a file the user
 /// chose, on the dialog's thread. A folder the user cannot write to
-/// ("Access is denied") is said at once, not after [`write`]'s waits for
+/// ("Access is denied") is said at once, not after [`write()`]'s waits for
 /// a file held for a moment.
 pub fn write_once(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {

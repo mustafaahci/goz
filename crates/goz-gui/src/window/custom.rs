@@ -88,7 +88,7 @@ impl Custom {
 }
 
 impl Fonts {
-    /// [`Fonts::new`] with a face and size of its own (`spec`; empty face
+    /// [`Fonts::make`] with a face and size of its own (`spec`; empty face
     /// and 0 size are the message font's).
     pub fn with(dpi: u32, zoom: u32, spec: &FontSpec) -> Fonts {
         Fonts::make(dpi, zoom, |lf| {

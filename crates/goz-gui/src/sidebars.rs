@@ -178,7 +178,7 @@ pub fn scoped(folder: Option<&str>, text: &str) -> String {
     scoped_with(folder, text, true)
 }
 
-/// [`scoped`], the folder's subfolders left out unless `subfolders`.
+/// `scoped`, the folder's subfolders left out unless `subfolders`.
 pub fn scoped_with(folder: Option<&str>, text: &str, subfolders: bool) -> String {
     match folder {
         Some(f) if !f.is_empty() => {

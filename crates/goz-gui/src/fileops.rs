@@ -329,7 +329,7 @@ fn operation(
     Ok(op)
 }
 
-/// Runs `job` as [`perform`] does, and says what it did: the shell's report
+/// Runs `job` as `perform` does, and says what it did: the shell's report
 /// on each item given (for a Delete, Paste or Rename), or each step's
 /// result (a `Job::Tool`).
 pub fn perform_logged(
@@ -404,7 +404,7 @@ pub fn perform(owner: HWND, job: &Job, silent: bool) -> Outcome {
     perform_logged(owner, job, silent).0
 }
 
-/// [`perform`] for a Delete, Paste or Rename, each operation telling
+/// `perform` for a Delete, Paste or Rename, each operation telling
 /// `sink` what it does.
 fn perform_with(owner: HWND, job: &Job, silent: bool, sink: &ProgressSink) -> Outcome {
     let new_op = |owner: HWND, kind: FileOp, silent: bool| operation(owner, kind, silent, sink);

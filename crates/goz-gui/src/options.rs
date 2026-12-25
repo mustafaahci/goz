@@ -286,7 +286,7 @@ impl<'a> Rows<'a> {
     }
 
     /// A check box `check_w` wide, a number box after it, and the unit
-    /// after that: Everything's "Keep search history for [90] days".
+    /// after that: Everything's "Keep search history for \[90\] days".
     pub fn check_number(
         &mut self,
         check: u16,

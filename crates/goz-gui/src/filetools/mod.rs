@@ -102,7 +102,7 @@ pub enum Step {
     /// Sets the times of the item at `path`: created, modified, accessed.
     Times { path: Vec<u16>, set: [Set; 3] },
     /// Makes a shortcut to `target`: at `link`, or beside the target as
-    /// "<name> - Shortcut.lnk" (in `desktop` instead when given).
+    /// `<name> - Shortcut.lnk` (in `desktop` instead when given).
     Shortcut {
         target: Vec<u16>,
         link: Option<Vec<u16>>,

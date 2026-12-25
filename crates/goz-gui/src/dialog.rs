@@ -65,7 +65,7 @@ impl Template {
     /// A page of another dialog, `cx` × `cy` dialog units in the message
     /// font: a child dialog (`DS_CONTROL`, `WS_EX_CONTROLPARENT`) whose
     /// controls the parent's Tab, arrow and access keys reach as its own.
-    /// Made hidden with [`Template::create_child`].
+    /// Made hidden with [`dlg::Template::create_child`].
     pub fn child(cx: i16, cy: i16) -> Template {
         let style = WS_CHILD | WS_CLIPSIBLINGS | (DS_CONTROL | DS_SETFONT) as u32;
         dialog_template("", style, WS_EX_CONTROLPARENT, (cx, cy))
