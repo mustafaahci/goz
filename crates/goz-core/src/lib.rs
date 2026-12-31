@@ -17,6 +17,7 @@ pub mod notify;
 pub mod output;
 pub mod proto;
 pub mod query;
+pub mod treesync;
 pub mod types;
 pub mod usn;
 pub mod wtf8;

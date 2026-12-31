@@ -1,0 +1,448 @@
+//! Keeps an index equal to a volume that has no journal, from change
+//! notifications and folder listings.
+//!
+//! A notification says which name changed; what is there now only a listing
+//! says. So [`TreeSync`] applies at once what a change makes certain (a name
+//! is gone, an entry was renamed), marks the folder to be read again, and
+//! takes a listing as the truth. The first build is the same thing with the
+//! root to be read: every folder a listing adds is read in turn.
+//!
+//! The caller owns the I/O and calls, in a loop:
+//!
+//! 1. [`TreeSync::on_changes`] for every buffer the watch gives, until it is
+//!    idle;
+//! 2. [`TreeSync::next_job`], and reads the folder it names;
+//! 3. `on_changes` again, until the watch is idle;
+//! 4. [`TreeSync::apply`] with what it read.
+//!
+//! Step 3 is what makes this correct. A folder is read by its path, and
+//! between steps 2 and 4 the path can come to name another folder: the
+//! folder is renamed and a new one takes its name. Its listing under the old
+//! folder's id would be wrong for good, since nothing changes there again to
+//! correct it. The rename's notification is readable once the rename is done,
+//! so step 3 sees it and the listing is dropped. It also means a listing never
+//! runs ahead of the changes: every one that came before it has been applied.
+//!
+//! The watch must be open before the root is first read. Then a change to a
+//! folder after its last listing always marks it again, so when no folder is
+//! waiting the index equals the volume. A lost notification breaks that, and
+//! the caller starts over with a new `TreeSync` and an empty index.
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::fold::fold_exact;
+use crate::index::{ListedEntry, ListingOutcome, Resolved, VolumeIndex, WALK_ROOT_FRN};
+use crate::notify::{Action, Change};
+use crate::types::Frn;
+use crate::wtf8;
+
+/// When a changed folder is read again, in milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// After this long without another change in it.
+    pub quiet: u64,
+    /// At the latest this long after the first change, however busy it is.
+    pub max_delay: u64,
+    /// This long after a listing that failed.
+    pub retry: u64,
+}
+
+/// A folder to read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    /// Its path from the volume's root, WTF-8; empty for the root.
+    pub path: Vec<u8>,
+}
+
+/// What reading a folder gave.
+#[derive(Clone, Debug)]
+pub enum Listing {
+    Entries(Vec<ListedEntry>),
+    /// Nothing is at the path, or it is no folder.
+    Gone,
+    /// It could not be read. It is tried again, and the volume is not in sync
+    /// until it is read.
+    Failed,
+}
+
+/// The folder being read.
+struct Reading {
+    folder: Frn,
+    path: Vec<u8>,
+    /// When it was first due, which a retry keeps.
+    since: u64,
+    /// It was added by a listing and has not been read before.
+    fresh: bool,
+    /// Its path may name another folder by now.
+    stale: bool,
+}
+
+/// Folders waiting for their changes to settle.
+#[derive(Default)]
+struct Waiting {
+    /// When each first changed, and when it is due.
+    of: HashMap<Frn, (u64, u64)>,
+    by_due: BTreeSet<(u64, Frn)>,
+    by_since: BTreeSet<(u64, Frn)>,
+}
+
+impl Waiting {
+    fn insert(&mut self, folder: Frn, since: u64, due: u64) {
+        self.remove(folder);
+        self.of.insert(folder, (since, due));
+        self.by_due.insert((due, folder));
+        self.by_since.insert((since, folder));
+    }
+
+    fn remove(&mut self, folder: Frn) -> Option<u64> {
+        let (since, due) = self.of.remove(&folder)?;
+        self.by_due.remove(&(due, folder));
+        self.by_since.remove(&(since, folder));
+        Some(since)
+    }
+
+    fn since(&self, folder: Frn) -> Option<u64> {
+        self.of.get(&folder).map(|&(since, _)| since)
+    }
+}
+
+/// See the [module documentation](self).
+pub struct TreeSync {
+    timing: Timing,
+    /// The high 16 bits of every id minted, so an id of one build is never
+    /// one of the build before it.
+    build: u16,
+    next_id: u64,
+    waiting: Waiting,
+    /// Folders added and not read yet, the oldest first. The last is read
+    /// next, so a tree is walked down before across and the list stays short.
+    fresh: Vec<(Frn, u64)>,
+    reading: Option<Reading>,
+    /// The old name of a rename whose new name is in the next buffer.
+    renamed_old: Option<(Vec<u8>, u64)>,
+    failed_in_a_row: u32,
+    short_names: Vec<Vec<u8>>,
+}
+
+impl TreeSync {
+    /// Starts a build: the root is the first folder to read. The index it is
+    /// used with must be new, with [`WALK_ROOT_FRN`] as its root.
+    pub fn new(build: u16, timing: Timing, now: u64) -> Self {
+        Self {
+            timing,
+            build,
+            next_id: WALK_ROOT_FRN.0 + 1,
+            waiting: Waiting::default(),
+            fresh: vec![(WALK_ROOT_FRN, now)],
+            reading: None,
+            renamed_old: None,
+            failed_in_a_row: 0,
+            short_names: Vec::new(),
+        }
+    }
+
+    /// Takes one buffer of changes, in order.
+    pub fn on_changes(&mut self, index: &mut VolumeIndex, changes: &[Change], now: u64) {
+        for change in changes {
+            if change.action == Action::RenamedNew
+                && let Some((old, _)) = self.renamed_old.take()
+            {
+                self.renamed(index, &old, &change.path, now);
+                continue;
+            }
+            self.settle_rename(index, now);
+            match change.action {
+                Action::Modified => {
+                    let (dir, _) = split(&change.path);
+                    self.mark_path(index, dir, &change.path, now);
+                }
+                Action::RenamedOld => {
+                    self.renamed_old = Some((change.path.clone(), now));
+                }
+                Action::Added | Action::Removed | Action::RenamedNew => {
+                    self.replaced(index, &change.path, now);
+                }
+            }
+        }
+    }
+
+    /// The next folder to read, `None` while none is due.
+    ///
+    /// Call it once the watch is idle. A job not yet applied is given up and
+    /// its folder waits again.
+    pub fn next_job(&mut self, index: &mut VolumeIndex, now: u64) -> Option<Job> {
+        self.settle_rename(index, now);
+        if let Some(r) = self.reading.take() {
+            self.again(&r, now);
+        }
+        loop {
+            // Changed folders first: they are few, and a long walk of new
+            // ones must not hold them up.
+            let due = self.waiting.by_due.first().filter(|(due, _)| *due <= now);
+            let (folder, since, fresh) = if let Some(&(_, folder)) = due {
+                let since = self.waiting.remove(folder).unwrap_or(now);
+                (folder, since, false)
+            } else {
+                let (folder, since) = self.fresh.pop()?;
+                (folder, since, true)
+            };
+            let Some(idx) = index.head_of(folder) else {
+                continue; // removed since
+            };
+            let mut path = Vec::new();
+            index.path_of(idx, &mut path);
+            self.reading = Some(Reading {
+                folder,
+                path: path.clone(),
+                since,
+                fresh,
+                stale: false,
+            });
+            return Some(Job { path });
+        }
+    }
+
+    /// Applies what the last [`Self::next_job`]'s folder was found to hold.
+    /// The watch must have been drained since the folder was read.
+    pub fn apply(
+        &mut self,
+        index: &mut VolumeIndex,
+        listing: Listing,
+        now_ft: i64,
+        now: u64,
+    ) -> ListingOutcome {
+        self.settle_rename(index, now);
+        let Some(reading) = self.reading.take() else {
+            return ListingOutcome::default();
+        };
+        if !index.is_folder(reading.folder) {
+            return ListingOutcome::default();
+        }
+        if reading.stale {
+            self.again(&reading, now);
+            return ListingOutcome::default();
+        }
+        match (listing, index.parent_frn(reading.folder)) {
+            (Listing::Entries(entries), _) => {
+                self.failed_in_a_row = 0;
+                let (build, next_id) = (self.build, &mut self.next_id);
+                let mut mint = || {
+                    let id = *next_id;
+                    *next_id += 1;
+                    Frn(u64::from(build) << 48 | id)
+                };
+                let out = index
+                    .reconcile_listing(reading.folder, &entries, now_ft, &mut mint)
+                    .unwrap_or_default();
+                self.fresh
+                    .extend(out.new_folders.iter().rev().map(|&f| (f, now)));
+                out
+            }
+            // Its parent's listing settles whether it is gone. Until then it
+            // counts as unread.
+            (Listing::Gone, Some(parent)) => {
+                self.mark(parent, now);
+                self.retry(&reading, now);
+                ListingOutcome::default()
+            }
+            (Listing::Failed, _) | (Listing::Gone, None) => {
+                self.failed_in_a_row += 1;
+                self.retry(&reading, now);
+                ListingOutcome::default()
+            }
+        }
+    }
+
+    /// Whether every folder added has been read or tried once: the build is
+    /// done, though changes made meanwhile may still wait.
+    pub fn is_built(&self) -> bool {
+        self.fresh.is_empty() && !self.reading.as_ref().is_some_and(|r| r.fresh)
+    }
+
+    /// How long the oldest change or unread folder has waited, `None` when the
+    /// index equals the volume.
+    pub fn backlog_age(&self, now: u64) -> Option<u64> {
+        [
+            self.waiting.by_since.first().map(|&(since, _)| since),
+            self.fresh.first().map(|&(_, since)| since),
+            self.reading.as_ref().map(|r| r.since),
+            self.renamed_old.as_ref().map(|&(_, since)| since),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|since| now.saturating_sub(since))
+    }
+
+    /// How long until a folder is due, 0 when one is now, `None` when none
+    /// waits: how long the watch may be waited on.
+    pub fn next_due(&self, now: u64) -> Option<u64> {
+        if !self.fresh.is_empty() || self.reading.is_some() || self.renamed_old.is_some() {
+            return Some(0);
+        }
+        let &(due, _) = self.waiting.by_due.first()?;
+        Some(due.saturating_sub(now))
+    }
+
+    /// Folders to be read.
+    pub fn pending_folders(&self) -> usize {
+        self.waiting.of.len() + self.fresh.len() + usize::from(self.reading.is_some())
+    }
+
+    /// Listings that failed since one last succeeded.
+    pub fn failed_in_a_row(&self) -> u32 {
+        self.failed_in_a_row
+    }
+
+    /// Takes the changed paths that go through what looks like a short (8.3)
+    /// name the index does not know. Windows does not promise a long name in
+    /// a notification, and the folder meant cannot be told from here: the
+    /// caller must expand the path and report it as a change again, or start
+    /// over.
+    pub fn take_short_names(&mut self) -> Vec<Vec<u8>> {
+        core::mem::take(&mut self.short_names)
+    }
+
+    fn renamed(&mut self, index: &mut VolumeIndex, old: &[u8], new: &[u8], now: u64) {
+        let (old_dir, old_name) = split(old);
+        let (new_dir, new_name) = split(new);
+        let known = match (index.resolve_folder(old_dir), index.resolve_folder(new_dir)) {
+            (Resolved::Found(from), Resolved::Found(to)) => index
+                .child_named(from, old_name)
+                .map(|entry| (from, to, entry)),
+            _ => None,
+        };
+        let Some((from, to, entry)) = known else {
+            self.replaced(index, old, now);
+            self.replaced(index, new, now);
+            return;
+        };
+        self.path_changed(old);
+        self.path_changed(new);
+        // A listing under way of the folder this happened in still shows the
+        // old name. Applied, it would drop a renamed folder and walk all it
+        // holds again.
+        if index.is_folder(entry)
+            && let Some(r) = &mut self.reading
+        {
+            r.stale |= r.folder == from || r.folder == to;
+        }
+        // Whatever had the new name was replaced.
+        if let Some(other) = index.child_named(to, new_name).filter(|&e| e != entry) {
+            index.remove_subtree(other);
+        }
+        let lossy = std::str::from_utf8(new_name).is_err();
+        if !index.move_entry(entry, to, new_name, lossy) {
+            index.remove_subtree(entry);
+        }
+        self.mark(from, now);
+        self.mark(to, now);
+    }
+
+    /// The name at `path` came, went, or did one and then the other. Whatever
+    /// the index has there is dropped before its folder is read again: a
+    /// folder replaced by another of the same name, moved in with all it
+    /// holds, gives no notification for what is below it, and a listing of
+    /// its parent alone would show nothing changed.
+    fn replaced(&mut self, index: &mut VolumeIndex, path: &[u8], now: u64) {
+        self.path_changed(path);
+        let (dir, name) = split(path);
+        if let Resolved::Found(parent) = index.resolve_folder(dir) {
+            if let Some(entry) = index.child_named(parent, name) {
+                index.remove_subtree(entry);
+            } else if is_short_name(name) {
+                self.short_names.push(path.to_vec());
+            }
+        }
+        self.mark_path(index, dir, path, now);
+    }
+
+    /// Notes that `path` may name something else from here on: a listing under
+    /// way at or below it is not to be trusted.
+    fn path_changed(&mut self, path: &[u8]) {
+        if let Some(r) = &mut self.reading {
+            r.stale |= is_at_or_below(&r.path, path);
+        }
+    }
+
+    /// Marks the folder at `dir`, or the nearest one above it that is
+    /// indexed: reading that one finds the rest, which is then walked.
+    /// `changed` is the path the change named.
+    fn mark_path(&mut self, index: &VolumeIndex, dir: &[u8], changed: &[u8], now: u64) {
+        match index.resolve_folder(dir) {
+            Resolved::Found(folder) => self.mark(folder, now),
+            Resolved::Missing { nearest, name } => {
+                if is_short_name(name) {
+                    self.short_names.push(changed.to_vec());
+                }
+                self.mark(nearest, now);
+            }
+        }
+    }
+
+    fn mark(&mut self, folder: Frn, now: u64) {
+        let since = self.waiting.since(folder).unwrap_or(now);
+        let due = (now + self.timing.quiet).min(since + self.timing.max_delay);
+        self.waiting.insert(folder, since, due);
+    }
+
+    /// Puts back a folder whose listing was dropped, to be read at once.
+    fn again(&mut self, r: &Reading, now: u64) {
+        if r.fresh {
+            self.fresh.push((r.folder, r.since));
+        } else {
+            self.waiting.insert(r.folder, r.since, now);
+        }
+    }
+
+    /// Puts back a folder that could not be read, to be tried later.
+    fn retry(&mut self, r: &Reading, now: u64) {
+        self.waiting
+            .insert(r.folder, r.since, now + self.timing.retry);
+    }
+
+    /// An old name whose new one did not follow is a removal.
+    fn settle_rename(&mut self, index: &mut VolumeIndex, now: u64) {
+        if let Some((old, _)) = self.renamed_old.take() {
+            self.replaced(index, &old, now);
+        }
+    }
+}
+
+/// A path's folder and last name.
+fn split(path: &[u8]) -> (&[u8], &[u8]) {
+    match memchr::memrchr(b'\\', path) {
+        Some(i) => (&path[..i], &path[i + 1..]),
+        None => (&[], path),
+    }
+}
+
+/// Whether `path` is `top` or below it, ignoring case.
+fn is_at_or_below(path: &[u8], top: &[u8]) -> bool {
+    let mut parts = path.split(|&b| b == b'\\');
+    top.split(|&b| b == b'\\').all(|t| {
+        parts
+            .next()
+            .is_some_and(|p| p == t || fold_exact(p) == fold_exact(t))
+    })
+}
+
+/// Whether `name` has the shape of a generated 8.3 name: `ALONGF~1.TXT`.
+fn is_short_name(name: &[u8]) -> bool {
+    let units = wtf8::to_utf16(name);
+    let (base, ext) = match units.iter().rposition(|&u| u == u16::from(b'.')) {
+        Some(i) => (&units[..i], &units[i + 1..]),
+        None => (&units[..], &[][..]),
+    };
+    let Some(tilde) = base.iter().rposition(|&u| u == u16::from(b'~')) else {
+        return false;
+    };
+    let digits = &base[tilde + 1..];
+    base.len() <= 8
+        && ext.len() <= 3
+        && !digits.is_empty()
+        && digits.iter().all(|u| (0x30..0x3A).contains(u))
+}
+
+#[cfg(test)]
+mod tests;
