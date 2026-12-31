@@ -6,7 +6,8 @@ use core::ptr::{self, NonNull};
 use core::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_TIMEOUT,
+    CloseHandle, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -14,7 +15,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+};
+use windows_sys::Win32::System::Ioctl::FSCTL_IS_VOLUME_MOUNTED;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, WaitForSingleObject,
 };
@@ -169,6 +173,52 @@ impl DirWatch {
     }
 }
 
+impl DirWatch {
+    /// Whether the volume is still the one the watch was opened on. A forced
+    /// dismount (`chkdsk /f`, a format) ends the watch without a word: the
+    /// volume is mounted again at the next access, changes there are reported
+    /// to nobody, and [`Self::poll`] says [`WatchRead::Idle`] for ever.
+    pub fn check_mounted(&self) -> Result<(), WinError> {
+        // An event of its own: the watch's belongs to the pending read.
+        // SAFETY: plain FFI; manual reset, not signaled, unnamed.
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(last_error("CreateEventW (mounted)"));
+        }
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..OVERLAPPED::default()
+        };
+        let mut bytes = 0;
+        // SAFETY: `dir` is a live handle and the call takes no buffers.
+        // `overlapped` outlives the request: one left pending is waited for.
+        let ok = unsafe {
+            let started = DeviceIoControl(
+                self.dir,
+                FSCTL_IS_VOLUME_MOUNTED,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut overlapped,
+            );
+            if started == 0 && GetLastError() == ERROR_IO_PENDING {
+                GetOverlappedResult(self.dir, &overlapped, &mut bytes, 1)
+            } else {
+                started
+            }
+        };
+        let result = match ok {
+            0 => Err(last_error("FSCTL_IS_VOLUME_MOUNTED")),
+            _ => Ok(()),
+        };
+        // SAFETY: `event` was created above and has no other owner.
+        unsafe { CloseHandle(event) };
+        result
+    }
+}
+
 /// `ERROR_NOTIFY_ENUM_DIR` is an overflow under another name.
 fn overflow_or(error: WinError) -> Result<WatchRead<'static>, WinError> {
     if error.code == ERROR_NOTIFY_ENUM_DIR {
@@ -253,6 +303,10 @@ mod tests {
         assert!(lost);
         fs::write(dir.0.join("after"), "").unwrap();
         assert!(names(&watch.poll(SOON).unwrap(), "after"));
+        // Asked with a read pending, which goes on.
+        watch.check_mounted().unwrap();
+        fs::write(dir.0.join("last"), "").unwrap();
+        while !names(&watch.poll(SOON).unwrap(), "last") {}
     }
 
     #[test]

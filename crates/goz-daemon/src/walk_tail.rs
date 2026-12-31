@@ -63,6 +63,18 @@ const TIMING: Timing = Timing {
 /// steadily would flip the phase on every read.
 const CATCH_UP_GRACE: u64 = 5_000;
 
+/// How often the volume is asked whether it is still the one watched, and how
+/// often a long listing is left to take in changes.
+const MOUNTED_EVERY: Duration = Duration::from_secs(5);
+const DRAIN_EVERY: Duration = Duration::from_millis(100);
+
+/// How long the second half of a rename may take to follow the first.
+const NEW_NAME_WAIT: Duration = Duration::from_millis(100);
+
+/// A served index is not replaced by one whose build ended with this many
+/// folders unread in a row: the disk stopped answering.
+const TOO_MANY_FAILED: u32 = 8;
+
 /// Starts the tail of a walked volume. Its first act is a full build, whether
 /// the volume was just found or its last tail stopped.
 pub(crate) fn spawn(state: Arc<VolumeState>) -> io::Result<TailHandle> {
@@ -176,8 +188,12 @@ impl WalkTail<'_> {
         }
         // Nothing but the root means it could not be read, or that the volume
         // is empty.
-        if self.sync.failed_in_a_row() > 0 && index.folders().nth(1).is_none() {
+        let failed = self.sync.failed_in_a_row();
+        if failed > 0 && index.folders().nth(1).is_none() {
             bail!("its root folder cannot be listed");
+        }
+        if failed >= TOO_MANY_FAILED && self.state.indexed.load(Ordering::Acquire) {
+            bail!("the last {failed} folders cannot be listed; keeping the index it has");
         }
         for c in columns.iter() {
             index.settle_column(c);
@@ -198,8 +214,13 @@ impl WalkTail<'_> {
     /// Keeps the index equal to the volume until stopped.
     fn follow(&mut self, columns: impl Fn() -> Columns) -> Result<()> {
         let mut index = self.state;
+        let mut asked: Option<Instant> = None;
         while !self.stopping() {
             self.pulse.beat();
+            if asked.is_none_or(|at| at.elapsed() >= MOUNTED_EVERY) {
+                self.watch.check_mounted()?;
+                asked = Some(Instant::now());
+            }
             self.follow_columns(columns());
             if self.losses.take_due(self.now()) {
                 tracing::info!(volume = %self.state.mount_prefix(), "reading every folder again after lost changes");
@@ -251,8 +272,8 @@ impl WalkTail<'_> {
         let Some(job) = index.with(|ix| self.sync.next_job(ix, now)) else {
             return Ok(None);
         };
-        let listing = self.list(&job.path);
         let losses = self.losses.count;
+        let listing = self.list(index, &job.path)?;
         self.drain(index, Duration::ZERO)?;
         // With changes lost, the folder's path may name another by now: the
         // job is left, and the folder waits again.
@@ -274,7 +295,6 @@ impl WalkTail<'_> {
                 WatchRead::Changes(buf) => notify::parse(buf).map_err(|e| e.to_string()),
                 WatchRead::Overflow => Err("more came than its buffer holds".to_string()),
             };
-            wait = Duration::ZERO;
             self.pulse.beat();
             let now = self.now();
             match changes {
@@ -288,6 +308,11 @@ impl WalkTail<'_> {
                     tracing::warn!(volume = %self.state.mount_prefix(), why, "changes were lost; every folder will be read again");
                 }
             }
+            wait = if self.sync.awaits_new_name() {
+                NEW_NAME_WAIT
+            } else {
+                Duration::ZERO
+            };
         }
         Ok(())
     }
@@ -322,9 +347,9 @@ impl WalkTail<'_> {
         path
     }
 
-    /// Reads one folder.
-    fn list(&self, rel: &[u8]) -> Listing {
-        match self.try_list(rel) {
+    /// Reads one folder. An error is the watch's.
+    fn list(&mut self, index: &mut impl IndexAccess, rel: &[u8]) -> Result<Listing> {
+        Ok(match self.try_list(index, rel)? {
             Ok(entries) => Listing::Entries(entries),
             Err(e)
                 if matches!(
@@ -338,38 +363,41 @@ impl WalkTail<'_> {
                 tracing::debug!(volume = %self.state.mount_prefix(), error = %e, "a folder could not be read; trying it again later");
                 Listing::Failed
             }
-        }
+        })
     }
 
-    fn try_list(&self, rel: &[u8]) -> io::Result<Vec<ListedEntry>> {
+    /// The outer error is the watch's, the inner one the folder's.
+    fn try_list(
+        &mut self,
+        index: &mut impl IndexAccess,
+        rel: &[u8],
+    ) -> Result<io::Result<Vec<ListedEntry>>> {
         let mut entries = Vec::new();
-        for (i, entry) in std::fs::read_dir(OsString::from_wide(&self.path_of(rel)))?.enumerate() {
-            // A folder can hold a million files on a slow disk.
-            if i % 1024 == 0 {
+        let folder = match std::fs::read_dir(OsString::from_wide(&self.path_of(rel))) {
+            Ok(folder) => folder,
+            Err(e) => return Ok(Err(e)),
+        };
+        let losses = self.losses.count;
+        let mut drained = Instant::now();
+        for entry in folder {
+            // A folder can hold a million files on a slow disk. Changes go on
+            // meanwhile: unread, they would overflow the watch, and one folder
+            // could keep the volume from ever being read to the end.
+            if entries.len() % 64 == 0 && drained.elapsed() >= DRAIN_EVERY {
                 self.pulse.beat();
-                if self.stopping() {
-                    return Err(io::ErrorKind::Interrupted.into());
+                self.drain(index, Duration::ZERO)?;
+                if self.stopping() || self.losses.count != losses {
+                    return Ok(Err(io::ErrorKind::Interrupted.into()));
                 }
+                self.publish_status();
+                drained = Instant::now();
             }
-            let entry = entry?;
-            let units: Vec<u16> = entry.file_name().encode_wide().collect();
-            let mut name = Vec::with_capacity(units.len());
-            wtf8::from_utf16(&units, &mut name);
-            // What the listing said, not another read of the disk.
-            let meta = entry.metadata()?;
-            entries.push(ListedEntry {
-                name_lossy: std::str::from_utf8(&name).is_err(),
-                name,
-                stat: StatInfo {
-                    size: meta.file_size(),
-                    mtime: meta.last_write_time() as i64,
-                    ctime: meta.creation_time() as i64,
-                    atime: meta.last_access_time() as i64,
-                    attributes: meta.file_attributes(),
-                },
-            });
+            match entry.and_then(|e| listed(&e)) {
+                Ok(e) => entries.push(e),
+                Err(e) => return Ok(Err(e)),
+            }
         }
-        Ok(entries)
+        Ok(Ok(entries))
     }
 
     /// Has every folder read again, into the index as it is.
@@ -423,6 +451,10 @@ impl WalkTail<'_> {
     }
 
     fn publish_status(&self) {
+        // Until there is an index the volume is `Bootstrapping`.
+        if !self.state.indexed.load(Ordering::Acquire) {
+            return;
+        }
         let phase = self.phase();
         if *self.state.phase.read() != phase {
             tracing::debug!(volume = %self.state.mount_prefix(), ?phase, "phase changed");
@@ -434,13 +466,33 @@ impl WalkTail<'_> {
     }
 }
 
+/// An entry as its folder lists it, not another read of the disk.
+fn listed(entry: &std::fs::DirEntry) -> io::Result<ListedEntry> {
+    let units: Vec<u16> = entry.file_name().encode_wide().collect();
+    let mut name = Vec::with_capacity(units.len());
+    wtf8::from_utf16(&units, &mut name);
+    let meta = entry.metadata()?;
+    Ok(ListedEntry {
+        name_lossy: std::str::from_utf8(&name).is_err(),
+        name,
+        stat: StatInfo {
+            size: meta.file_size(),
+            mtime: meta.last_write_time() as i64,
+            ctime: meta.creation_time() as i64,
+            atime: meta.last_access_time() as i64,
+            attributes: meta.file_attributes(),
+        },
+    })
+}
+
 /// The phase of a volume whose oldest unread change is `backlog` ms old.
-/// `rereading`: every folder is to be read again.
+/// `failing`: the last folder read could not be. `rereading`: every folder is
+/// to be read again.
 fn phase_of(backlog: Option<u64>, failing: bool, rereading: bool) -> VolumePhase {
     let behind = backlog.is_some_and(|age| age > CATCH_UP_GRACE);
     if behind && failing {
         VolumePhase::Offline
-    } else if behind || rereading {
+    } else if behind || failing || rereading {
         VolumePhase::Rescanning
     } else {
         VolumePhase::Live
@@ -793,7 +845,8 @@ mod tests {
         use VolumePhase::{Live, Offline, Rescanning};
         let late = Some(CATCH_UP_GRACE + 1);
         assert_eq!(phase_of(None, false, false), Live);
-        assert_eq!(phase_of(Some(CATCH_UP_GRACE), true, false), Live);
+        assert_eq!(phase_of(Some(CATCH_UP_GRACE), false, false), Live);
+        assert_eq!(phase_of(Some(0), true, false), Rescanning);
         assert_eq!(phase_of(late, false, false), Rescanning);
         assert_eq!(phase_of(late, true, false), Offline);
         assert_eq!(phase_of(None, false, true), Rescanning);

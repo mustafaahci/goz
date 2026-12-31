@@ -71,9 +71,14 @@ pub(crate) fn kind_of(vol: &VolumeInfo, fat: bool) -> Option<VolumeKind> {
     match vol.filesystem.as_str() {
         _ if !vol.is_fixed => None,
         "NTFS" => Some(VolumeKind::Ntfs),
-        "exFAT" | "FAT32" if fat && !vol.mounts.is_empty() => Some(VolumeKind::Walked),
+        fs if fat && is_fat(fs) && !vol.mounts.is_empty() => Some(VolumeKind::Walked),
         _ => None,
     }
+}
+
+/// Whether goz reads the filesystem named `fs` folder by folder.
+pub(crate) fn is_fat(fs: &str) -> bool {
+    matches!(fs, "exFAT" | "FAT32")
 }
 
 /// Bootstraps every fixed NTFS volume once, for `gozd scan`. A volume that
