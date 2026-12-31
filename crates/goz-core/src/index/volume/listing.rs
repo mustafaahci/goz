@@ -44,40 +44,56 @@ impl VolumeIndex {
         Some(self.entries.frn(self.entries.parent(idx)))
     }
 
-    /// The entry of `parent` named `name`: by its exact bytes, else a folder
-    /// whose name differs only in case. A file whose case differs is not
-    /// looked for, since that would read the whole folder for every new name;
-    /// listing the folder settles it.
+    /// The entry of `parent` named `name`: a folder in any case, or a file by
+    /// its exact bytes. A file whose case differs is not looked for, since
+    /// that would read the whole folder for every new name; listing the folder
+    /// settles it.
     pub fn child_named(&self, parent: Frn, name: &[u8]) -> Option<Frn> {
         let parent = self.folder(parent)?;
-        let exact = self.names.find(name).and_then(|id| {
-            self.name_chain(id)
-                .find(|&idx| self.entries.parent(idx) == parent)
-        });
-        exact
-            .or_else(|| self.child_folder_any_case(parent, name))
+        self.child_folder(parent, name)
+            .or_else(|| self.child_exact(parent, self.names.find(name)?))
             .map(|idx| self.entries.frn(idx))
     }
 
-    /// The scope index ignores accents as well as case and a filesystem does
-    /// not, so its candidates are compared again.
-    fn child_folder_any_case(&self, parent: EntryIdx, name: &[u8]) -> Option<EntryIdx> {
+    /// The folder in `parent` named `name`, ignoring case. The scope index
+    /// ignores accents too and a filesystem does not, so its candidates are
+    /// compared again.
+    fn child_folder(&self, parent: EntryIdx, name: &[u8]) -> Option<EntryIdx> {
         let (folded, exact) = (fold(name), fold_exact(name));
         self.child_dirs(parent, &folded)
             .find(|&idx| fold_exact(self.names.raw_bytes(self.entries.name_id(idx))) == exact)
     }
 
+    /// The entry of `parent` with the name `id`. Goes through the entries of
+    /// that name and those of the folder side by side, since either can be
+    /// very many (`index.js` on a volume, a folder of photos), and ends with
+    /// the shorter.
+    fn child_exact(&self, parent: EntryIdx, id: NameId) -> Option<EntryIdx> {
+        self.name_chain(id)
+            .zip(self.children(parent))
+            .find_map(|(named, child)| {
+                if self.entries.parent(named) == parent {
+                    Some(named)
+                } else {
+                    (self.entries.name_id(child) == id).then_some(child)
+                }
+            })
+    }
+
     /// The folder at `path`, components separated by `\`, or how far the
     /// index goes towards it. The empty path is the root.
     pub fn resolve_folder<'a>(&self, path: &'a [u8]) -> Resolved<'a> {
-        let mut at = self.root_frn();
+        let mut at = self.root;
         for name in path.split(|&b| b == b'\\').filter(|c| !c.is_empty()) {
-            match self.child_named(at, name).filter(|&f| self.is_folder(f)) {
+            match self.child_folder(at, name) {
                 Some(next) => at = next,
-                None => return Resolved::Missing { nearest: at, name },
+                None => {
+                    let nearest = self.entries.frn(at);
+                    return Resolved::Missing { nearest, name };
+                }
             }
         }
-        Resolved::Found(at)
+        Resolved::Found(self.entries.frn(at))
     }
 
     /// Removes an entry with everything below it, the deepest first. The root
@@ -118,8 +134,9 @@ impl VolumeIndex {
     /// A name in both keeps its id and takes the new size and dates, unless a
     /// file became a folder or the reverse. A new name gets an id from `mint`;
     /// a name no longer listed goes with all below it. `now_ft` is the date
-    /// recently changed of what is new or differs, 0 for none. `None` when `folder` is not
-    /// an indexed folder. The generation moves only when something changed.
+    /// recently changed of what is new or differs, 0 for none. `None` when
+    /// `folder` is not an indexed folder. The generation moves only when
+    /// something changed.
     pub fn reconcile_listing(
         &mut self,
         folder: Frn,
@@ -310,5 +327,38 @@ mod tests {
         e.stat.attributes |= 2;
         assert_eq!(read(&mut ix, &e, 70), 1);
         assert_eq!(ix.entry(idx).rtime(), Some(70));
+    }
+
+    /// Found whether the name is common on the volume or the folder is large,
+    /// and only in the folder asked for.
+    #[test]
+    fn a_child_is_found_by_its_name_and_folder() {
+        let mut ix = VolumeIndex::new(WALK_ROOT_FRN, FrnMap::sparse());
+        let mut last = WALK_ROOT_FRN.0;
+        let mut mint = || {
+            last += 1;
+            Frn(last)
+        };
+        let dirs: Vec<_> = (0..20).map(|i| listed(&format!("d{i}"), true, 0)).collect();
+        ix.reconcile_listing(WALK_ROOT_FRN, &dirs, 0, &mut mint);
+        let mut files = vec![listed("index.js", false, 1)];
+        for i in 0..19 {
+            let other_case = format!("D{i}");
+            let dir = ix.resolve_folder(other_case.as_bytes());
+            let Resolved::Found(dir) = dir else {
+                panic!("d{i} is not found in another case")
+            };
+            files.push(listed(&format!("only {i}"), false, 1));
+            ix.reconcile_listing(dir, &files, 0, &mut mint);
+        }
+        for i in 0..20 {
+            let dir = ix.child_named(WALK_ROOT_FRN, format!("d{i}").as_bytes());
+            let has = |name: &str| ix.child_named(dir.unwrap(), name.as_bytes());
+            let found = has("index.js");
+            assert_eq!(found.is_some(), i < 19);
+            assert!(found.is_none_or(|f| ix.parent_frn(f) == dir));
+            assert_eq!(has("only 7").is_some(), (7..19).contains(&i));
+            assert_eq!(has("INDEX.js"), None);
+        }
     }
 }

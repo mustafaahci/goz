@@ -171,6 +171,7 @@ impl TreeSync {
 
     /// Takes one buffer of changes, in order.
     pub fn on_changes(&mut self, index: &mut VolumeIndex, changes: &[Change], now: u64) {
+        let before = index.len();
         for change in changes {
             if change.action == Action::RenamedNew
                 && let Some((old, _)) = self.renamed_old.take()
@@ -192,7 +193,17 @@ impl TreeSync {
                 }
             }
         }
-        self.waiting.forget_removed(index);
+        // Changes add nothing, so fewer entries is the sign of a removal.
+        if index.len() < before {
+            self.waiting.forget_removed(index);
+        }
+    }
+
+    /// Whether a rename's new name is still to come. It follows at once, and
+    /// taken without it the rename is a removal: the folder's files are gone
+    /// until it has been walked again.
+    pub fn awaits_new_name(&self) -> bool {
+        self.renamed_old.is_some()
     }
 
     /// The next folder to read, `None` while none is due.
