@@ -377,6 +377,15 @@ impl NameStore {
         id
     }
 
+    /// The id of `name` if it was ever interned; no entry may bear it now.
+    pub(crate) fn find(&self, name: &[u8]) -> Option<NameId> {
+        self.by_bytes
+            .find(hash_bytes(name), |&id| {
+                self.raw_bytes_of(self.pairs[id as usize]) == name
+            })
+            .copied()
+    }
+
     /// Appends `bytes` and their NUL separator to an arena, growing it as a
     /// settled buffer when `settled` (see [`room_for`]).
     fn push(buf: &mut Vec<u8>, bytes: &[u8], settled: bool) -> NameRef {

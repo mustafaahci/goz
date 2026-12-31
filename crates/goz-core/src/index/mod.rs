@@ -21,8 +21,8 @@ pub(crate) use store::NameId;
 pub use store::{ColumnValues, ComponentBytes, EntryFlags, FrnMap, NameRef};
 pub use volume::{
     Anomaly, ApplyOutcome, ColumnSwitch, CompactPlan, EntryView, FolderSizePlan, IndexMemory,
-    IndexStats, LinkTarget, NTFS_ROOT_FRN, NameMergePlan, PathStatus, Room, RoomPlan, StatInfo,
-    VolumeIndex, WtfName,
+    IndexStats, LinkTarget, ListedEntry, ListingOutcome, NTFS_ROOT_FRN, NameMergePlan, PathStatus,
+    Resolved, Room, RoomPlan, StatInfo, VolumeIndex, WALK_ROOT_FRN, WtfName,
 };
 
 #[cfg(test)]

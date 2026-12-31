@@ -41,8 +41,14 @@ use hashbrown::HashTable;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
+mod listing;
+
 /// NTFS reserves MFT record 5 for the volume root directory.
 pub const NTFS_ROOT_FRN: Frn = Frn(0x0005_0000_0000_0005);
+
+/// The root folder's id on a volume whose ids are minted, not read from the
+/// disk (see [`crate::treesync`]).
+pub const WALK_ROOT_FRN: Frn = Frn(1);
 
 /// Synthetic name for the lost+found root (never collides: `$` names are NTFS
 /// metafiles, and this FRN is unreachable).
@@ -357,6 +363,41 @@ pub struct ApplyOutcome {
     /// caller should [`VolumeIndex::plan_name_merge`] off the write lock and
     /// then [`VolumeIndex::install_name_merge`].
     pub wants_merge: bool,
+}
+
+/// One name read from a folder (see [`VolumeIndex::reconcile_listing`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedEntry {
+    /// The name in WTF-8.
+    pub name: Vec<u8>,
+    pub name_lossy: bool,
+    pub stat: StatInfo,
+}
+
+/// What [`VolumeIndex::reconcile_listing`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListingOutcome {
+    /// The folders it added, whose contents are not read yet.
+    pub new_folders: Vec<Frn>,
+    pub added: u32,
+    pub removed: u32,
+    pub changed: u32,
+    /// As [`ApplyOutcome::wants_compact`].
+    pub wants_compact: bool,
+    /// As [`ApplyOutcome::wants_merge`].
+    pub wants_merge: bool,
+}
+
+/// Where [`VolumeIndex::resolve_folder`] got to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolved<'a> {
+    Found(Frn),
+    /// `nearest` is the last folder of the path that is indexed; it holds no
+    /// folder called `name`.
+    Missing {
+        nearest: Frn,
+        name: &'a [u8],
+    },
 }
 
 enum UpsertResult {
