@@ -47,6 +47,7 @@ regex-syntax = "0.8"
 jiff = "0.2"
 # winfs
 windows-sys = { version = "0.61", features = [
+    "Wdk_Storage_FileSystem",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Globalization",

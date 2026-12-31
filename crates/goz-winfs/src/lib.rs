@@ -28,6 +28,8 @@ mod console;
 #[cfg(windows)]
 mod device_notify;
 #[cfg(windows)]
+mod dir_list;
+#[cfg(windows)]
 mod dir_watch;
 #[cfg(windows)]
 mod elevation;
@@ -79,6 +81,8 @@ pub use clock::awake_time;
 pub use console::{ansi_to_string, ctrl_c_flag, persistent_handler, pipe_client_process_id};
 #[cfg(windows)]
 pub use device_notify::{DeviceEvent, DeviceNotification};
+#[cfg(windows)]
+pub use dir_list::{DirList, ListRead};
 #[cfg(windows)]
 pub use dir_watch::{DirWatch, WatchRead};
 #[cfg(windows)]
