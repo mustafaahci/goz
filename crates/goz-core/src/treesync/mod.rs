@@ -43,7 +43,8 @@ pub struct Timing {
     pub quiet: u64,
     /// At the latest this long after the first change, however busy it is.
     pub max_delay: u64,
-    /// This long after a listing that failed.
+    /// At the latest this long after a listing that failed. The first tries
+    /// come sooner, each waiting as long as the folder already has.
     pub retry: u64,
 }
 
@@ -99,6 +100,20 @@ impl Waiting {
         self.by_due.remove(&(due, folder));
         self.by_since.remove(&(since, folder));
         Some(since)
+    }
+
+    /// Forgets the folders no longer indexed, which else would count as
+    /// waiting until they were due.
+    fn forget_removed(&mut self, index: &VolumeIndex) {
+        let gone: Vec<Frn> = self
+            .of
+            .keys()
+            .copied()
+            .filter(|&f| !index.is_folder(f))
+            .collect();
+        for folder in gone {
+            self.remove(folder);
+        }
     }
 
     fn since(&self, folder: Frn) -> Option<u64> {
@@ -177,6 +192,7 @@ impl TreeSync {
                 }
             }
         }
+        self.waiting.forget_removed(index);
     }
 
     /// The next folder to read, `None` while none is due.
@@ -249,6 +265,9 @@ impl TreeSync {
                     .unwrap_or_default();
                 self.fresh
                     .extend(out.new_folders.iter().rev().map(|&f| (f, now)));
+                if out.removed > 0 {
+                    self.waiting.forget_removed(index);
+                }
                 out
             }
             // Its parent's listing settles whether it is gone. Until then it
@@ -411,8 +430,8 @@ impl TreeSync {
 
     /// Puts back a folder that could not be read, to be tried later.
     fn retry(&mut self, r: &Reading, now: u64) {
-        self.waiting
-            .insert(r.folder, r.since, now + self.timing.retry);
+        let wait = (now - r.since).clamp(self.timing.quiet, self.timing.retry);
+        self.waiting.insert(r.folder, r.since, now + wait);
     }
 
     /// An old name whose new one did not follow is a removal.

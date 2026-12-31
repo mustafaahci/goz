@@ -7,7 +7,7 @@
 
 use super::{ListedEntry, ListingOutcome, Resolved, VolumeIndex};
 use crate::fold::{fold, fold_exact};
-use crate::index::columns::{self, Column};
+use crate::index::columns::{self, ATTRIB_UNKNOWN, Column};
 use crate::index::store::{EntryFlags, NameId};
 use crate::types::{EntryIdx, Frn};
 use crate::usn::record::FILE_ATTRIBUTE_DIRECTORY;
@@ -118,7 +118,7 @@ impl VolumeIndex {
     /// A name in both keeps its id and takes the new size and dates, unless a
     /// file became a folder or the reverse. A new name gets an id from `mint`;
     /// a name no longer listed goes with all below it. `now_ft` is the date
-    /// recently changed of what is new or differs. `None` when `folder` is not
+    /// recently changed of what is new or differs, 0 for none. `None` when `folder` is not
     /// an indexed folder. The generation moves only when something changed.
     pub fn reconcile_listing(
         &mut self,
@@ -177,22 +177,36 @@ impl VolumeIndex {
         Some(out)
     }
 
-    /// Writes what `e` says of entry `idx`, if it differs from what is held.
+    /// Writes what `e` says of entry `idx` where the index holds something
+    /// else, and returns whether the entry changed. A column just switched on
+    /// takes its value without that, and so does a new date accessed, which is
+    /// no change of the file.
     fn restat(&mut self, idx: EntryIdx, e: &ListedEntry, now_ft: i64) -> bool {
         let view = self.entry(idx);
         let cols = self.columns();
-        let same = (e.is_dir() || view.size() == Some(e.stat.size))
-            && view.mtime() == Some(e.stat.mtime)
-            && (!cols.contains(Column::DateCreated)
-                || self.entries.date(Column::DateCreated, idx) == columns::date_of(e.stat.ctime))
-            && (!cols.contains(Column::DateAccessed)
-                || self.entries.date(Column::DateAccessed, idx) == columns::date_of(e.stat.atime))
-            && (!cols.contains(Column::Attributes)
-                || self.entries.packed_attrib(idx) == columns::packed_of(e.stat.attributes));
-        if !same {
+        let differs = |c: Column, ft: i64| {
+            let (old, new) = (self.entries.date(c, idx), columns::date_of(ft));
+            (
+                cols.contains(c) && old != new,
+                columns::known(old).is_some(),
+            )
+        };
+        let (created, created_known) = differs(Column::DateCreated, e.stat.ctime);
+        let (accessed, _) = differs(Column::DateAccessed, e.stat.atime);
+        let attrib = self.entries.packed_attrib(idx);
+        let attribs =
+            cols.contains(Column::Attributes) && attrib != columns::packed_of(e.stat.attributes);
+        let changed = !e.is_dir() && view.size() != Some(e.stat.size)
+            || view.mtime() != Some(e.stat.mtime)
+            || created && created_known
+            || attribs && attrib != ATTRIB_UNKNOWN;
+        if changed {
             self.write_stat(idx, e, now_ft);
+        } else if created || accessed || attribs {
+            self.set_stat_info(self.entries.frn(idx), &e.stat);
+            self.dirty += 1;
         }
-        !same
+        changed
     }
 
     fn write_stat(&mut self, idx: EntryIdx, e: &ListedEntry, now_ft: i64) {
@@ -267,5 +281,34 @@ mod tests {
         assert_eq!(read(&mut ix, &now), (1, 0, 0));
         assert_eq!(read(&mut ix, &[]), (0, 3, 0));
         assert_eq!(id(&ix, "a"), None);
+    }
+
+    /// Reading a folder again fills a column switched on since, and that is
+    /// not a change of what it holds; a new attribute is.
+    #[test]
+    fn a_listing_fills_a_new_column_without_a_change() {
+        let mut ix = VolumeIndex::new(WALK_ROOT_FRN, FrnMap::sparse());
+        let mut e = listed("a", false, 1);
+        (e.stat.ctime, e.stat.atime) = (7, 8);
+        let mut read = |ix: &mut VolumeIndex, e: &ListedEntry, now: i64| {
+            let e = std::slice::from_ref(e);
+            let out = ix.reconcile_listing(WALK_ROOT_FRN, e, now, &mut || Frn(2));
+            out.unwrap().changed
+        };
+        read(&mut ix, &e, 0);
+        for c in Column::ALL {
+            ix.set_column(c, true);
+        }
+        let idx = ix.head_of(Frn(2)).unwrap();
+        assert_eq!(read(&mut ix, &e, 50), 0);
+        let v = ix.entry(idx);
+        assert_eq!((v.ctime(), v.atime(), v.rtime()), (Some(7), Some(8), None));
+        assert!(v.attrib().is_some());
+        e.stat.atime = 9;
+        assert_eq!(read(&mut ix, &e, 60), 0);
+        assert_eq!(ix.entry(idx).atime(), Some(9));
+        e.stat.attributes |= 2;
+        assert_eq!(read(&mut ix, &e, 70), 1);
+        assert_eq!(ix.entry(idx).rtime(), Some(70));
     }
 }

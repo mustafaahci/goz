@@ -495,6 +495,24 @@ fn a_folder_that_cannot_be_read_waits_and_is_tried_again() {
 }
 
 #[test]
+fn a_folder_that_cannot_be_read_is_forgotten_once_removed() {
+    let (mut r, [_, deep, ..]) = Run::sample(Style::Fat);
+    r.fs.create(deep, "new.txt", false);
+    r.fs.failing = true;
+    while r.sync.failed_in_a_row() < 4 {
+        r.turn(usize::MAX, |_, _| {});
+        r.now += 10;
+    }
+    r.fs.failing = false;
+    r.fs.delete(deep);
+    r.drain(1);
+    r.now += TIMING.quiet;
+    r.turn(1, |_, _| {});
+    assert_eq!(r.sync.pending_folders(), 0);
+    r.check();
+}
+
+#[test]
 fn a_short_name_the_index_does_not_know_is_reported() {
     let (mut r, _) = Run::sample(Style::Fat);
     let mut report = |path: &str| {
