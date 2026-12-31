@@ -110,7 +110,7 @@ It takes effect at once, without a restart, and `goz --status` shows each volume
 - **Changes show up a little later**, usually within half a second, and within a few seconds while a folder keeps changing.
 - **Very many changes at once** can be more than Windows keeps. gozd notices, reads every folder again and flags results incomplete until it is done; `goz --status` counts how often that happened.
 - **The date accessed is only as new as the last listing** of its folder. Windows could report a file that was only opened, but reading a folder counts as access too, so gozd would follow its own tracks.
-- **A folder being read cannot be renamed for that moment**, as with any program that has a folder open. On an SSD that is a fraction of a second, right after something changed there; trying again works.
+- **Renaming a folder while goz reads below it** waits a moment for goz to let go. In rare cases Windows refuses it ("Access is denied"), most likely while a volume is read for the first time; trying again works.
 - **Only fixed disks.** USB sticks and other drives Windows calls removable are not indexed, and neither is ReFS. A FAT32 volume without a drive letter or folder, such as the EFI system partition, is skipped.
 
 ## Search syntax
