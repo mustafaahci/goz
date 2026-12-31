@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Options → Indexes → "Index exFAT and FAT32 volumes", off by default: gozd then indexes fixed exFAT and FAT32 disks too.
+
 ## [0.9.0] - 2026-12-25
 
 ### Added

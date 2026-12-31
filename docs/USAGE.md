@@ -84,6 +84,7 @@ gozd has Everything 1.5's Options > Indexes switches, under Everything's names a
 | `index_date_accessed` | off | Keeps each entry's date accessed in the index |
 | `index_attributes` | off | Keeps each entry's attributes in the index |
 | `index_recent_changes` | off | Keeps the date recently changed: when gozd saw a create, write, move or rename of the entry in the journal |
+| `index_fat_volumes` | off | Indexes fixed exFAT and FAT32 volumes too (see [exFAT and FAT32](#exfat-and-fat32)); goz's own switch |
 | `fast_size_sort`, `fast_date_modified_sort` | on | Accepted, kept and reported (see below) |
 | `fast_date_created_sort`, `fast_date_accessed_sort`, `fast_attributes_sort`, `fast_extension_sort` | off | Accepted, kept and reported (see below) |
 
@@ -94,6 +95,22 @@ A column that is off costs no memory at all. One that is on costs 8 bytes an ent
 A property that is not indexed still works, as in Everything, only slower: the columns are read from disk for the rows a page shows (outside the index lock), and a search or a sort that needs one runs in two steps: a first search with those terms weakened as far as their place under NOTs allows finds the candidates, gozd reads their values from disk by FRN with the index lock released, and a second search answers exactly. That read counts against the query's 10 s budget, so `attrib:h` alone over a whole volume is refused as too slow while `attrib:h ext:dll` is quick. The date recently changed exists only in the index, so with `index_recent_changes` off every entry's is unknown: `rc:today` finds nothing and `!rc:today` everything, as in Everything.
 
 The `fast_*_sort` switches ask Everything to keep a sorted order of a column. goz sorts a column when a query asks, under the index lock, with integer keys: measured once on a 3M-entry synthetic volume, a full sort by date created took 127 ms and by date modified 92 ms, and by attributes 248 ms (most rows tie on a few attribute sets, so their names break the ties, as name ranks folded into the key). An extension sort of 2.4M matches of 3M entries took 217 ms, its first 100 rows 37 ms. None is slow enough to pay for a kept order, which would cost 4 bytes an entry per column and its upkeep on every change, so goz keeps none: the switches are accepted, kept and reported, and change nothing.
+
+## exFAT and FAT32
+
+gozd indexes fixed exFAT and FAT32 volumes when `index_fat_volumes` is on. Switch it on from an elevated prompt, or in goz-gui under Options > Indexes:
+
+```
+goz --config set index_fat_volumes=1
+```
+
+It takes effect at once, without a restart, and `goz --status` shows each volume's filesystem and how long it took to read. Searching, sorting, folder sizes and the optional columns work as on NTFS. What differs:
+
+- **Every start reads every folder.** These filesystems keep no change journal, so gozd cannot catch up on what happened while it was not running. On an SSD this takes seconds at most; on a hard disk it can take minutes with many folders, and results are flagged incomplete until it is done.
+- **Changes show up a little later**, usually within half a second, and within a few seconds while a folder keeps changing.
+- **Very many changes at once** can be more than Windows keeps. gozd notices, reads every folder again and flags results incomplete until it is done; `goz --status` counts how often that happened.
+- **A folder being read cannot be renamed for that moment**, as with any program that has a folder open. On an SSD that is a few milliseconds; trying again works.
+- **Only fixed disks.** USB sticks and other drives Windows calls removable are not indexed, and neither is ReFS. A FAT32 volume without a drive letter or folder, such as the EFI system partition, is skipped.
 
 ## Search syntax
 

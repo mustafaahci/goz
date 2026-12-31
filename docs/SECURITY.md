@@ -4,7 +4,7 @@
 
 goz has the same trust model as Everything. Stated plainly:
 
-- The daemon runs **elevated** and builds its index from a raw NTFS MFT read, which bypasses per-file NTFS ACLs. The index therefore contains the name, size, and timestamps of every file on every tracked volume, regardless of who can normally read them.
+- The daemon runs **elevated** and builds its index from a raw NTFS MFT read, which bypasses per-file NTFS ACLs. The index therefore contains the name, size, and timestamps of every file on every tracked volume, regardless of who can normally read them. exFAT and FAT32 volumes, indexed only when `index_fat_volumes` is on, are read through the filesystem instead; they have no ACLs to bypass.
 - The service runs as Local System from `C:\Program Files\goz\gozd.exe`, where the installer puts it, or `gozd install` copies it from wherever it was downloaded or built. The installer offers no other folder. Only administrators can write under Program Files, so no other program can replace the binary the service starts. The folder comes from Windows' known-folder store, not from the `ProgramFiles` environment variable, which the user installing it could have changed.
 - The query pipe (`\\.\pipe\goz-v1`) grants **Authenticated Users** read/write, so any authenticated local user can query the index. It exposes only that metadata, never file contents. On a shared machine, treat filenames as visible to all local users.
 - Any such user can also keep the daemon busy. A query searches each volume for at most 10 s, under a lock the index's updates and the other queries wait for, and stops sooner when its client disconnects with no further request pending, so one user's queries delay the rest by seconds at a time, not minutes.

@@ -7,7 +7,7 @@
 
 **goz** *(göz, pronounced /ɟøz/)* is an instant file-search engine for Windows NTFS, written in Rust: an open-source alternative to voidtools Everything.
 
-It indexes every filename on your fixed NTFS volumes, keeps the index in sync as files change, and answers searches in milliseconds, from the command line, from the [desktop app](#desktop-app), or from your own programs over a named pipe.
+It indexes every filename on your fixed NTFS volumes, and on exFAT and FAT32 ones if you [switch them on](docs/USAGE.md#exfat-and-fat32), keeps the index in sync as files change, and answers searches in milliseconds, from the command line, from the [desktop app](#desktop-app), or from your own programs over a named pipe.
 
 ## Features
 
@@ -33,7 +33,7 @@ goz's installer includes it ([Install](#install)); there is a portable `goz-gui`
 
 ## Requirements
 
-- Windows 10 or 11, NTFS volumes
+- Windows 10 or 11, NTFS volumes (exFAT and FAT32 as an option)
 - Administrator rights to install the service
 - Rust 1.94 or newer, only to build from source
 

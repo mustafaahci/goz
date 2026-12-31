@@ -12,7 +12,7 @@ goz is five crates:
 
 ## Index coherence
 
-goz indexes fixed NTFS volumes; removable drives and non-NTFS filesystems (ReFS, exFAT, FAT32) are out of scope and are not tracked. The set of indexed volumes follows the machine: every 30 seconds the daemon lists the volumes, starts indexing each fixed NTFS volume it does not index yet (an external disk attached, a disk that was not ready at boot, a BitLocker volume unlocked later), and drops each volume that is no longer listed.
+goz indexes fixed NTFS volumes and, with `index_fat_volumes` on, fixed exFAT and FAT32 volumes ([below](#exfat-and-fat32)); removable drives and ReFS are out of scope and are not tracked. The set of indexed volumes follows the machine: every 30 seconds the daemon lists the volumes, starts indexing each such volume it does not index yet (an external disk attached, a disk that was not ready at boot, a BitLocker volume unlocked later), and drops each volume that is no longer listed.
 
 The daemon answers queries from the moment it starts. A volume is `bootstrapping` until its first build is published and, like `rescanning`, flags results incomplete; a volume that cannot be opened says why as `failed` and is retried on the same budget as a tail that exits.
 
@@ -23,6 +23,18 @@ The index is a cache of the filesystem, and a cache that cannot prove it is cohe
 - **offline** (or `snapshot`, for a volume that can never have a journal), reported as no longer tracking.
 
 There is never a silent fourth state. `--status`, the daemon handshake, and every result page decide a volume's state with a single shared rule, so a client can always tell whether the results it just got are complete.
+
+## exFAT and FAT32
+
+These filesystems have no MFT to read, no change journal to follow and no file ids to trust, so goz keeps such a volume current another way. It lists every folder once, then follows change notifications (`ReadDirectoryChangesW` on the root) and lists again only the folders they name.
+
+- **A notification is a hint, a listing is the truth.** A notification says that a folder changed, never what goes into the index. `treesync` waits until a folder has been quiet for a moment (at most 2 s), lists it, and applies the differences. A notification that is late, repeated or out of order costs a listing, not a wrong entry. An entry's own size and dates are read by path.
+- **A listing is dropped if its folder moved meanwhile.** A folder is listed by path but applied by the entry goz knows it as. After each listing the notifications that arrived are read first, and if the folder or one above it was renamed, removed or replaced, the listing is thrown away and the folder read again. Without this rule, one folder's files could end up in another, silently and for good.
+- **Lost changes are seen.** Windows drops notifications when they come faster than they are read, and says so. The volume is then `rescanning`: it stays searchable, flagged incomplete, while every folder is read again into the live index. A volume that keeps losing changes is read again less and less often, so a long backup run does not keep a disk busy.
+- **A watch can die without a word.** After a forced dismount (`chkdsk /f`, a format) the volume is mounted again at the next access, but changes there are reported to nobody. Every 5 s goz asks its folder handle whether the volume is still mounted; if not, the volume is `offline` until the supervisor has it read anew, about half a minute later.
+- **Ids are goz's own.** Entries get made-up ids, which name nothing on the disk, so goz never opens a file by one: what is not indexed is read by path.
+
+There is no journal to replay, so every start of gozd reads every folder again. That is quick on an SSD and slow on a hard disk, where each folder costs a seek, and it is why the option is off by default. A volume that is still being read, or has folders waiting for more than 5 s, flags results incomplete, by the same rule as every other volume.
 
 ## Hard links
 
