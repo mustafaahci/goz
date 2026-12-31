@@ -14,6 +14,7 @@
 //! and greyed. The database location, the multi-user database file name,
 //! the journal and Force Rebuild are Everything's own, with nothing in
 //! gozd to set: they are shown greyed, as Everything lays the page out.
+//! "Index exFAT and FAT32 volumes" is goz's own.
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -56,12 +57,14 @@ const FAST_EXTENSION: u16 = 1206;
 const FORCE_REBUILD: u16 = 1191;
 /// goz-gui's own: what the page says of gozd's settings.
 const NOTE: u16 = 1600;
+/// goz-gui's own: gozd's `index_fat_volumes`.
+const FAT_VOLUMES: u16 = 1601;
 
 /// The page's own message: the settings' source answered.
 const WM_LOADED: u32 = WM_APP + 423;
 
 /// Each setting of gozd's and its check box.
-const SWITCHES: [(Key, u16); 11] = [
+const SWITCHES: [(Key, u16); 12] = [
     (Key::IndexRecentChanges, RECENT),
     (Key::FastSizeSort, FAST_SIZE),
     (Key::IndexFolderSize, FOLDER_SIZE),
@@ -73,6 +76,7 @@ const SWITCHES: [(Key, u16); 11] = [
     (Key::IndexAttributes, ATTRIBUTES),
     (Key::FastAttributesSort, FAST_ATTRIBUTES),
     (Key::FastExtensionSort, FAST_EXTENSION),
+    (Key::IndexFatVolumes, FAT_VOLUMES),
 ];
 
 /// Everything's own, with nothing in gozd to set: always greyed (their
@@ -503,6 +507,14 @@ impl Page for Indexes {
             WS_TABSTOP,
             0,
             (0, 162, 59, 14),
+        )
+        .control(
+            Class::Button,
+            "Index exFAT and FAT32 &volumes",
+            FAT_VOLUMES,
+            check,
+            0,
+            (right_x, 164, right_w, 10),
         )
         .control(Class::Static, "", NOTE, SS_LEFT, 0, (0, 182, 257, 50));
     }

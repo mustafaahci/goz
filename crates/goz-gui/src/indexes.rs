@@ -22,7 +22,8 @@ use std::sync::Arc;
 use crate::win;
 use goz_core::proto::{ConfigChange, feature};
 
-/// The settings, as Everything's keys name them, in the page's order.
+/// The settings, as gozd's options name them (Everything's names but for the
+/// last), in the page's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     IndexRecentChanges,
@@ -36,10 +37,12 @@ pub enum Key {
     IndexAttributes,
     FastAttributesSort,
     FastExtensionSort,
+    /// goz's own: Everything lists its volumes on other pages.
+    IndexFatVolumes,
 }
 
 impl Key {
-    pub const ALL: [Key; 11] = [
+    pub const ALL: [Key; 12] = [
         Key::IndexRecentChanges,
         Key::FastSizeSort,
         Key::IndexFolderSize,
@@ -51,6 +54,7 @@ impl Key {
         Key::IndexAttributes,
         Key::FastAttributesSort,
         Key::FastExtensionSort,
+        Key::IndexFatVolumes,
     ];
 
     /// Everything's name for it (its INI key, gozd's `Config` field).
@@ -67,6 +71,7 @@ impl Key {
             Key::IndexAttributes => "index_attributes",
             Key::FastAttributesSort => "fast_attributes_sort",
             Key::FastExtensionSort => "fast_extension_sort",
+            Key::IndexFatVolumes => "index_fat_volumes",
         }
     }
 
@@ -100,7 +105,7 @@ impl Key {
 
 /// gozd's index settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexConfig([bool; 11]);
+pub struct IndexConfig([bool; 12]);
 
 impl Default for IndexConfig {
     /// Everything's defaults.
@@ -138,7 +143,7 @@ impl IndexConfig {
 
 /// A change to gozd's settings: each setting to set, or `None` to keep.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IndexChange([Option<bool>; 11]);
+pub struct IndexChange([Option<bool>; 12]);
 
 impl IndexChange {
     pub fn is_empty(&self) -> bool {

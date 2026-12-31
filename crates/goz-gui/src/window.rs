@@ -3148,6 +3148,9 @@ fn status_text(s: &DaemonStatus) -> String {
         let entries = crate::text::fmt("{} entries", &[&format::grouped(v.entries)]);
         let phase = phase_text(&v.phase);
         out.push_str(&format!("{mounts}    {phase}    {entries}"));
+        if v.walk.is_some() {
+            out.push_str(&format!("    ({})", v.filesystem));
+        }
         if v.metadata_pending {
             out.push_str(crate::text::tr("    (reading sizes and dates)"));
         }

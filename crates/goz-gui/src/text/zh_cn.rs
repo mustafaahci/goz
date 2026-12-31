@@ -668,6 +668,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("I&ndex attributes", "索引属性(&N)"),
     ("Fast attrib&utes sort", "快速属性排序(&U)"),
     ("Fast e&xtension sort", "快速扩展名排序(&X)"),
+    (
+        "Index exFAT and FAT32 &volumes",
+        "索引 exFAT 和 FAT32 卷(&V)",
+    ),
     ("&Force Rebuild", "强制重建(&F)"),
     ("Show &commands containing:", "显示包含以下内容的命令(&C):"),
     ("Shortcuts", "快捷键"),
