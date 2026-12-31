@@ -311,40 +311,66 @@ impl WalkTail<'_> {
 
     /// Hands the changes there are to [`TreeSync`], waiting up to `wait` for
     /// the first: all of them, or [`MOST_READS`] buffers when they keep coming.
-    fn drain(&mut self, index: &mut impl IndexAccess, mut wait: Duration) -> Result<()> {
+    fn drain(&mut self, index: &mut impl IndexAccess, wait: Duration) -> Result<()> {
+        let mut wait = wait.max(self.new_name_wait());
         let mut reads = 0;
         while !self.stopping() && (reads < MOST_READS || self.sync.awaits_new_name()) {
             reads += 1;
-            let changes = match self.watch.poll(wait)? {
-                WatchRead::Idle => break,
-                WatchRead::Changes(buf) => notify::parse(buf).map_err(|e| e.to_string()),
-                WatchRead::Overflow => Err("more came than its buffer holds".to_string()),
-            };
-            self.pulse.beat();
-            let now = self.now();
-            match changes {
-                Ok(changes) => {
-                    self.losses.changed(now);
-                    index.with(|ix| self.sync.on_changes(ix, &changes, now));
-                    self.expand_short_names(index, now);
-                }
-                Err(why) => {
-                    self.losses.lost(now);
-                    tracing::warn!(volume = %self.state.mount_prefix(), why, "changes were lost; every folder will be read again");
-                }
+            if !self.take_changes(index, wait)? {
+                break;
             }
-            wait = if self.sync.awaits_new_name() {
-                NEW_NAME_WAIT
-            } else {
-                Duration::ZERO
-            };
+            wait = self.new_name_wait();
+        }
+        self.expand_short_names(index);
+        Ok(())
+    }
+
+    /// [`Self::drain`] for while a folder is open: it never waits, as nobody
+    /// can rename a folder above that one meanwhile. A rename's second half
+    /// and short names are left to the drain that follows the listing.
+    fn drain_while_listing(&mut self, index: &mut impl IndexAccess) -> Result<()> {
+        for _ in 0..MOST_READS {
+            if self.stopping() || !self.take_changes(index, Duration::ZERO)? {
+                break;
+            }
         }
         Ok(())
     }
 
+    fn new_name_wait(&self) -> Duration {
+        if self.sync.awaits_new_name() {
+            NEW_NAME_WAIT
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Hands one buffer of changes to [`TreeSync`]; `false` when none came
+    /// within `wait`.
+    fn take_changes(&mut self, index: &mut impl IndexAccess, wait: Duration) -> Result<bool> {
+        let changes = match self.watch.poll(wait)? {
+            WatchRead::Idle => return Ok(false),
+            WatchRead::Changes(buf) => notify::parse(buf).map_err(|e| e.to_string()),
+            WatchRead::Overflow => Err("more came than its buffer holds".to_string()),
+        };
+        self.pulse.beat();
+        let now = self.now();
+        match changes {
+            Ok(changes) => {
+                self.losses.changed(now);
+                index.with(|ix| self.sync.on_changes(ix, &changes, now));
+            }
+            Err(why) => {
+                self.losses.lost(now);
+                tracing::warn!(volume = %self.state.mount_prefix(), why, "changes were lost; every folder will be read again");
+            }
+        }
+        Ok(true)
+    }
+
     /// Reports again, by its long name, a change that named a folder by its
     /// short one.
-    fn expand_short_names(&mut self, index: &mut impl IndexAccess, now: u64) {
+    fn expand_short_names(&mut self, index: &mut impl IndexAccess) {
         let long: Vec<Change> = self
             .sync
             .take_short_names()
@@ -356,6 +382,7 @@ impl WalkTail<'_> {
             })
             .collect();
         if !long.is_empty() {
+            let now = self.now();
             index.with(|ix| self.sync.on_changes(ix, &long, now));
             self.sync.take_short_names();
         }
@@ -404,7 +431,7 @@ impl WalkTail<'_> {
             if entries.len() % 64 == 0 && drained.elapsed() >= DRAIN_EVERY {
                 self.pulse.beat();
                 self.check_mounted()?;
-                self.drain(index, Duration::ZERO)?;
+                self.drain_while_listing(index)?;
                 if self.stopping() || self.losses.count != losses {
                     return Ok(Err(io::ErrorKind::Interrupted.into()));
                 }
@@ -748,6 +775,27 @@ mod tests {
         }
     }
 
+    /// A tail for a test to drive by hand.
+    fn tail_of<'a>(
+        v: &'a Volume,
+        stop: &'a AtomicBool,
+        pulse: &'a TailPulse,
+        watch_buffer: u32,
+    ) -> WalkTail<'a> {
+        WalkTail {
+            state: &v.state,
+            root: v.state.guid.encode_utf16().collect(),
+            stop,
+            pulse,
+            clock: Instant::now(),
+            watch: DirWatch::open(&v.state.guid, watch_buffer).unwrap(),
+            sync: TreeSync::new(1, TIMING, 0),
+            losses: LossPolicy::default(),
+            reading_all: None,
+            asked_mounted: None,
+        }
+    }
+
     #[test]
     fn a_volume_is_indexed_then_followed() {
         let mut v = Volume::new();
@@ -876,18 +924,7 @@ mod tests {
     fn lost_changes_are_made_good() {
         let v = Volume::new();
         let (stop, pulse) = (AtomicBool::new(false), TailPulse::new());
-        let mut tail = WalkTail {
-            state: &v.state,
-            root: v.state.guid.encode_utf16().collect(),
-            stop: &stop,
-            pulse: &pulse,
-            clock: Instant::now(),
-            watch: DirWatch::open(&v.state.guid, 512).unwrap(),
-            sync: TreeSync::new(1, TIMING, 0),
-            losses: LossPolicy::default(),
-            reading_all: None,
-            asked_mounted: None,
-        };
+        let mut tail = tail_of(&v, &stop, &pulse, 512);
         assert!(tail.build(Columns::NONE).unwrap());
         assert_eq!(v.phase(), VolumePhase::Live);
 
@@ -912,6 +949,38 @@ mod tests {
         tail.end_read_all();
         assert_eq!(tail.phase(), VolumePhase::Live);
         assert_eq!(v.indexed(), v.on_disk());
+    }
+
+    /// With a folder open nothing waits for a rename's second half, and the
+    /// first is not taken for a removal: the drain after it gets the other.
+    #[test]
+    fn half_a_rename_is_kept_while_a_folder_is_open() {
+        let v = Volume::new();
+        let (stop, pulse) = (AtomicBool::new(false), TailPulse::new());
+        let mut tail = tail_of(&v, &stop, &pulse, WATCH_BUFFER);
+        assert!(tail.build(Columns::NONE).unwrap());
+        let docs = v.id("docs").unwrap();
+        let half = |action, path: &str| Change {
+            action,
+            path: path.into(),
+        };
+        let mut index = tail.state;
+        let now = tail.now();
+        index.with(|ix| {
+            tail.sync
+                .on_changes(ix, &[half(Action::RenamedOld, "docs")], now);
+        });
+        let began = Instant::now();
+        tail.drain_while_listing(&mut index).unwrap();
+        assert!(began.elapsed() < NEW_NAME_WAIT);
+        assert!(tail.sync.awaits_new_name());
+        tail.drain(&mut index, Duration::ZERO).unwrap();
+        assert!(began.elapsed() >= NEW_NAME_WAIT, "but after it, one does");
+        index.with(|ix| {
+            tail.sync
+                .on_changes(ix, &[half(Action::RenamedNew, "papers")], now);
+        });
+        assert_eq!(v.id("papers"), Some(docs));
     }
 
     /// Another thread keeps changing the tree, reusing a few names, while the
