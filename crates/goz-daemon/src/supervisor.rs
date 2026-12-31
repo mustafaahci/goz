@@ -5,9 +5,9 @@
 //! a tail whose first act is the full build. That one path serves a volume
 //! listed at startup, a volume attached later, a volume whose start failed (a
 //! disk not ready at boot), and a tail that exited. Each scan the supervisor
-//! also lists the machine's volumes on a worker thread, adds the fixed NTFS
-//! volumes it does not index yet, and removes the indexed volumes no longer
-//! listed (see [`diff_volumes`]). A volume is served from the moment it is
+//! also lists the machine's volumes on a worker thread, adds the volumes goz
+//! indexes (see [`bootstrap::kind_of`]) that it does not index yet, and
+//! removes the indexed volumes no longer listed (see [`diff_volumes`]). A volume is served from the moment it is
 //! found, `Bootstrapping` until its first build is published.
 //!
 //! For each tail it reads the [`Pulse`] and gives one of three verdicts, one
@@ -43,9 +43,9 @@
 //! teardown is [`Supervisor::shutdown`] and nothing else holds a tail.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -56,7 +56,8 @@ use parking_lot::{Condvar, Mutex};
 use crate::bootstrap;
 use crate::pulse::{Pulse, awake_secs};
 use crate::tail::{self, TailHandle};
-use crate::volume_state::{VolumeRegistry, VolumeState};
+use crate::volume_state::{VolumeKind, VolumeRegistry, VolumeState};
+use crate::walk_tail;
 
 /// Pause between supervision scans, and so the longest a volume attached
 /// meanwhile waits to be found.
@@ -188,29 +189,39 @@ fn accrue_health(prev: Option<u64>, pulse: Pulse, live: bool, now: u64) -> Optio
 /// How one listing of the machine's volumes changes the indexed set.
 #[derive(Debug)]
 struct VolumeChanges<'a> {
-    /// Listed, fixed NTFS, and not indexed: index these.
-    found: Vec<&'a VolumeInfo>,
-    /// Indexed and no longer listed: drop these.
+    /// Listed, to be indexed, and not indexed: index these.
+    found: Vec<(&'a VolumeInfo, VolumeKind)>,
+    /// Indexed and no longer listed, or no longer wanted: drop these.
     gone: Vec<&'a str>,
 }
 
 /// Compares `listed`, the machine's volumes now, with the GUIDs of the
-/// `indexed` ones.
+/// `indexed` ones. `fat`: exFAT and FAT32 volumes are wanted.
 ///
-/// Only a volume missing from the listing is gone. A listed volume that now
+/// Only a volume missing from the listing is gone, or a walked one once those
+/// are not wanted. A listed volume that now
 /// classifies differently stays indexed: a filesystem query that fails once
 /// (a waking disk) reads as not NTFS, and dropping the volume for it would
 /// cost a full rebuild on the next scan. A listed volume goz does not index
 /// yet is asked again every scan, so a disk that was not ready, or a BitLocker
-/// volume unlocked later, is found once it reads as fixed NTFS.
-fn diff_volumes<'a>(indexed: &[&'a str], listed: &'a [VolumeInfo]) -> VolumeChanges<'a> {
+/// volume unlocked later, is found once its filesystem can be read.
+fn diff_volumes<'a>(
+    indexed: &[(&'a str, VolumeKind)],
+    listed: &'a [VolumeInfo],
+    fat: bool,
+) -> VolumeChanges<'a> {
     let is_listed = |guid: &str| listed.iter().any(|v| v.guid_path == guid);
     VolumeChanges {
         found: listed
             .iter()
-            .filter(|v| !indexed.contains(&v.guid_path.as_str()) && bootstrap::indexable(v))
+            .filter(|v| indexed.iter().all(|(guid, _)| *guid != v.guid_path))
+            .filter_map(|v| Some((v, bootstrap::kind_of(v, fat)?)))
             .collect(),
-        gone: indexed.iter().copied().filter(|g| !is_listed(g)).collect(),
+        gone: indexed
+            .iter()
+            .filter(|(guid, kind)| !is_listed(guid) || (*kind == VolumeKind::Walked && !fat))
+            .map(|&(guid, _)| guid)
+            .collect(),
     }
 }
 
@@ -250,6 +261,20 @@ struct SignalState {
     tails_stopped: bool,
     /// Posted by the volumes' removal notifications, oldest first.
     posted: Vec<Posted>,
+    /// The volumes should be listed now rather than at the next scan.
+    relist: bool,
+}
+
+/// The running supervisor's signals, for [`list_volumes_now`].
+static RUNNING: Mutex<Weak<Signals>> = Mutex::new(Weak::new());
+
+/// Has the supervisor list the machine's volumes now: which ones goz indexes
+/// has changed.
+pub(crate) fn list_volumes_now() {
+    if let Some(signals) = RUNNING.lock().upgrade() {
+        signals.state.lock().relist = true;
+        signals.wake.notify_all();
+    }
 }
 
 /// One removal event of the volume `guid`.
@@ -323,14 +348,19 @@ impl Signals {
         }
     }
 
-    /// Waits until shutdown, a posted removal or `until`, and returns the
-    /// removals posted, or `None` once stopped.
+    /// Waits until shutdown, a posted removal, a listing asked for or `until`,
+    /// and returns the removals posted, or `None` once stopped.
     fn wait(&self, until: Instant) -> Option<Vec<Posted>> {
         let mut state = self.state.lock();
-        while !state.stopped && state.posted.is_empty() && Instant::now() < until {
+        while !state.stopped && state.posted.is_empty() && !state.relist && Instant::now() < until {
             self.wake.wait_until(&mut state, until);
         }
         (!state.stopped).then(|| std::mem::take(&mut state.posted))
+    }
+
+    /// Whether a listing was asked for since the last call.
+    fn take_relist(&self) -> bool {
+        std::mem::take(&mut self.state.lock().relist)
     }
 
     /// Whether shutdown has begun.
@@ -373,7 +403,7 @@ pub(crate) struct Supervisor {
 }
 
 impl Supervisor {
-    /// Adds every fixed NTFS volume in `listed`, the machine's volumes at
+    /// Adds every volume to index in `listed`, the machine's volumes at
     /// startup, to `volumes` as `Bootstrapping`, starts a tail on each, and
     /// starts the supervision thread. Returns before any volume is indexed,
     /// so queries are answered, flagged incomplete, while they index. Fails
@@ -387,6 +417,7 @@ impl Supervisor {
             state: Mutex::new(SignalState::default()),
             wake: Condvar::new(),
         });
+        *RUNNING.lock() = Arc::downgrade(&signals);
         let mut fleet = Fleet::new(volumes, signals.clone());
         fleet.starting = Some(Instant::now());
         fleet.reconcile(listed, Instant::now());
@@ -483,6 +514,8 @@ struct Fleet {
     /// the removal can still name one, so discovery leaves it out until a
     /// listing begun after.
     removed: Vec<(String, Instant)>,
+    /// Whether exFAT and FAT32 volumes are indexed.
+    fat: fn() -> bool,
 }
 
 /// A volume let go of for a removal that has not ended.
@@ -501,6 +534,7 @@ impl Fleet {
             signals,
             removing: HashMap::new(),
             removed: Vec::new(),
+            fat: || crate::config::current().index_fat_volumes,
         }
     }
 
@@ -511,8 +545,8 @@ impl Fleet {
     fn reconcile(&mut self, listed: &[VolumeInfo], taken: Instant) {
         self.removed.retain(|(_, at)| *at > taken);
         let current = self.volumes.current();
-        let indexed: Vec<&str> = current.iter().map(|v| v.guid.as_str()).collect();
-        let changes = diff_volumes(&indexed, listed);
+        let indexed: Vec<_> = current.iter().map(|v| (v.guid.as_str(), v.kind)).collect();
+        let changes = diff_volumes(&indexed, listed, (self.fat)());
         // Once shutdown has begun, stop_all stops every tail, so a volume left
         // waits for it, and a volume found now would only be stopped.
         for guid in changes.gone {
@@ -524,18 +558,22 @@ impl Fleet {
         if self.signals.stopping() {
             return;
         }
-        for vol in changes.found {
+        for (vol, kind) in changes.found {
             let guid = vol.guid_path.as_str();
             if self.removing.contains_key(guid) || self.removed.iter().any(|(g, _)| g == guid) {
                 continue;
             }
-            let state = Arc::new(VolumeState::found(
-                vol.guid_path.clone(),
-                vol.mounts.clone(),
-            ));
+            let (guid, mounts) = (vol.guid_path.clone(), vol.mounts.clone());
+            let state = Arc::new(match kind {
+                VolumeKind::Ntfs => VolumeState::found(guid, mounts),
+                VolumeKind::Walked => {
+                    VolumeState::found_walked(guid, mounts, vol.filesystem.clone())
+                }
+            });
             tracing::info!(
                 volume = %state.mount_prefix(),
                 guid = %state.guid,
+                filesystem = %state.filesystem,
                 "volume found; indexing it"
             );
             self.volumes.add(state.clone());
@@ -871,7 +909,9 @@ fn supervise(mut fleet: Fleet, signals: &Signals) {
         tracing::error!(
             "volume supervisor panicked; tails keep running unsupervised (no stuck-I/O rescue, revival, volume changes or safe removal) until shutdown"
         );
-        while signals.wait(Instant::now() + SCAN_INTERVAL).is_some() {}
+        while signals.wait(Instant::now() + SCAN_INTERVAL).is_some() {
+            signals.take_relist();
+        }
     }
     fleet.stop_all();
 }
@@ -918,7 +958,7 @@ fn scan_loop(fleet: &mut Fleet, signals: &Signals) {
         let Some(relist) = fleet.act_on(posted) else {
             return;
         };
-        if relist {
+        if signals.take_relist() || relist {
             // A volume found now must get its first poll a full scan
             // interval after its start, the grace `poll_revival` assumes.
             fleet.discover();
@@ -1173,8 +1213,16 @@ impl Supervised {
                         // Before the tail takes the handle, so a removal
                         // asked for from now on reaches the supervisor.
                         let notification = watch_removal(&handle, &state, signals);
-                        tail::spawn(state.clone(), handle)
-                            .map(|tail| Started { tail, notification })
+                        let tail = match state.kind {
+                            VolumeKind::Ntfs => tail::spawn(state.clone(), handle),
+                            // It needs no handle on the volume, and the
+                            // notification outlives this one.
+                            VolumeKind::Walked => {
+                                drop(handle);
+                                walk_tail::spawn(state.clone())
+                            }
+                        };
+                        tail.map(|tail| Started { tail, notification })
                     });
                 // A volume with no index says why now, not when the next scan
                 // collects this outcome, up to 30 s later, as a volume that
@@ -1403,13 +1451,80 @@ mod tests {
             listed(STICK, false, true),
             listed(PLUGGED, true, true),
         ];
-        let changes = diff_volumes(&[C, D, UNPLUGGED], &now);
-        let found: Vec<&str> = changes.found.iter().map(|v| v.guid_path.as_str()).collect();
+        let ntfs = |guids: [&'static str; 3]| guids.map(|g| (g, VolumeKind::Ntfs));
+        let was = ntfs([C, D, UNPLUGGED]);
+        let changes = diff_volumes(&was, &now, false);
+        let found: Vec<&str> = changes
+            .found
+            .iter()
+            .map(|(v, _)| v.guid_path.as_str())
+            .collect();
         assert_eq!(found, [PLUGGED]);
         assert_eq!(changes.gone, [UNPLUGGED]);
 
-        let unchanged = diff_volumes(&[C, D, PLUGGED], &now);
+        let was = ntfs([C, D, PLUGGED]);
+        let unchanged = diff_volumes(&was, &now, false);
         assert!(unchanged.found.is_empty() && unchanged.gone.is_empty());
+    }
+
+    /// exFAT and FAT32 volumes are found only while they are wanted, fixed and
+    /// mounted, and are let go of once they are not wanted.
+    #[test]
+    fn fat_volumes_are_indexed_while_wanted() {
+        let volume = |guid: &str, filesystem: &str, is_fixed: bool, mount: &str| VolumeInfo {
+            filesystem: filesystem.into(),
+            mounts: (!mount.is_empty())
+                .then(|| mount.into())
+                .into_iter()
+                .collect(),
+            ..listed(guid, is_fixed, false)
+        };
+        let now = [
+            listed(C, true, true),
+            volume(D, "exFAT", true, r"D:\"),
+            volume(PLUGGED, "FAT32", true, r"E:\"),
+            volume(UNPLUGGED, "FAT32", true, ""), // the EFI partition
+            volume(STICK, "exFAT", false, r"F:\"),
+        ];
+        let (mut fleet, volumes) = fleet();
+        fleet.reconcile(&now, Instant::now());
+        assert_eq!(indexed(&volumes), [C], "off unless asked for");
+
+        fleet.fat = || true;
+        fleet.reconcile(&now, Instant::now());
+        assert_eq!(indexed(&volumes), [C, D, PLUGGED]);
+        let d = volumes.current()[1].clone();
+        assert_eq!(
+            (d.kind, d.filesystem.as_str()),
+            (VolumeKind::Walked, "exFAT")
+        );
+
+        // A filesystem that could not be read once drops nothing.
+        let misread = [
+            listed(C, true, false),
+            listed(D, true, false),
+            now[2].clone(),
+        ];
+        fleet.reconcile(&misread, Instant::now());
+        assert_eq!(indexed(&volumes), [C, D, PLUGGED]);
+
+        fleet.fat = || false;
+        fleet.reconcile(&now, Instant::now());
+        assert_eq!(indexed(&volumes), [C]);
+        for s in &mut fleet.supervised {
+            settle_start(s);
+        }
+    }
+
+    /// A listing asked for wakes the supervision thread, once.
+    #[test]
+    fn a_listing_asked_for_wakes_the_wait() {
+        let signals = signals();
+        signals.state.lock().relist = true;
+        let started = Instant::now();
+        assert!(signals.wait(started + Duration::from_secs(20)).is_some());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(signals.take_relist() && !signals.take_relist());
     }
 
     /// A listed volume is in the registry, `Bootstrapping`, as soon as the

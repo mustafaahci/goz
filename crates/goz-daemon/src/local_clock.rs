@@ -60,7 +60,7 @@ impl LocalClock for MachineClock {
 }
 
 /// The system time as a FILETIME.
-fn now_filetime() -> i64 {
+pub(crate) fn now_filetime() -> i64 {
     let ticks = |d: std::time::Duration| i64::try_from(d.as_nanos() / 100).unwrap_or(i64::MAX);
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(since) => FILETIME_UNIX_EPOCH.saturating_add(ticks(since)),

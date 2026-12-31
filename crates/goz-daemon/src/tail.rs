@@ -138,11 +138,33 @@ impl TailHandle {
 /// volume was just found or its previous tail exited and left it untailed for
 /// a while.
 pub(crate) fn spawn(state: Arc<VolumeState>, handle: VolumeHandle) -> std::io::Result<TailHandle> {
+    let mount = state.mount_prefix().to_string();
+    // The handle moves INTO tail_loop so its CloseHandle runs before the pulse
+    // retires; `Retired` is a promise that joining is instant, and a close is
+    // itself an IRP a sick device can pend.
+    spawn_thread(mount, move |stop, pulse| {
+        tail_loop(&state, handle, stop, pulse);
+        // A volume left a Snapshot has no tail to follow the options
+        // any more: a switch made while it was built is applied now,
+        // and later ones by the options' change (see
+        // `switch_columns_without_tail`).
+        if !stop.load(Ordering::Relaxed) && *state.phase.read() == VolumePhase::Snapshot {
+            spawn_columns_without_tail(Arc::clone(&state));
+        }
+    })
+}
+
+/// Starts a volume's tail thread, which runs `tail` until it returns or sees
+/// the stop flag, and hands back what the supervisor watches and stops it
+/// with.
+pub(crate) fn spawn_thread(
+    mount: String,
+    tail: impl FnOnce(&AtomicBool, &TailPulse) + Send + 'static,
+) -> std::io::Result<TailHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let pulse = Arc::new(TailPulse::new());
     let pulse_thread = pulse.clone();
-    let mount = state.mount_prefix().to_string();
     // The supervisor needs a REAL handle to this thread, and duplicating one
     // must happen ON the thread (the pseudo-handle is per-thread), so the
     // thread sends it back before entering the loop.
@@ -168,20 +190,9 @@ pub(crate) fn spawn(state: Arc<VolumeState>, handle: VolumeHandle) -> std::io::R
             // Publishes `Retired` on ANY exit: the stop flag, a give-up
             // return, or a panic unwind. This is what lets the supervisor
             // trust silence: the only way to stop stamping without retiring
-            // is to be genuinely wedged in a syscall. The handle moves INTO
-            // tail_loop so its CloseHandle runs before this guard fires;
-            // `Retired` is a promise that joining is instant, and a close is
-            // itself an IRP a sick device can pend.
+            // is to be genuinely wedged in a syscall.
             let _retired = pulse_thread.retire_on_drop();
-            tail_loop(&state, handle, &stop_thread, &pulse_thread);
-            // A volume left a Snapshot has no tail to follow the options
-            // any more: a switch made while it was built is applied now,
-            // and later ones by the options' change (see
-            // `switch_columns_without_tail`).
-            if !stop_thread.load(Ordering::Relaxed) && *state.phase.read() == VolumePhase::Snapshot
-            {
-                spawn_columns_without_tail(Arc::clone(&state));
-            }
+            tail(&stop_thread, &pulse_thread);
         })?;
     let io_handle = io_rx
         .recv()
@@ -498,20 +509,7 @@ impl ColumnBuilder {
             (index.columns(), index.settled_columns())
         };
         if have != want {
-            // A column switched on is allocated and filled under an
-            // upgradable read, so queries keep reading (and no other writer
-            // runs) while tens of MB are written; the write lock only swaps
-            // it in. One switched off is freed after the lock.
-            let guard = state.index.upgradable_read();
-            let plan = guard.plan_columns(want);
-            let mut index = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
-            let freed = index.switch_columns(plan);
-            if want.contains(Column::RecentChange) {
-                index.settle_column(Column::RecentChange);
-            }
-            drop(index);
-            drop(freed);
-            tracing::info!(volume = %state.mount_prefix(), columns = ?want, "optional columns switched");
+            switch_columns(state, want);
             self.failed = Columns::NONE;
         }
         let todo = want
@@ -597,6 +595,25 @@ impl ColumnBuilder {
     }
 }
 
+/// Switches the optional columns of a volume to `want`: one switched on holds
+/// nothing yet, except the date recently changed, which needs no fill.
+pub(crate) fn switch_columns(state: &VolumeState, want: Columns) {
+    // A column switched on is allocated and filled under an upgradable read,
+    // so queries keep reading (and no other writer runs) while tens of MB are
+    // written; the write lock only swaps it in. One switched off is freed
+    // after the lock.
+    let guard = state.index.upgradable_read();
+    let plan = guard.plan_columns(want);
+    let mut index = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
+    let freed = index.switch_columns(plan);
+    if want.contains(Column::RecentChange) {
+        index.settle_column(Column::RecentChange);
+    }
+    drop(index);
+    drop(freed);
+    tracing::info!(volume = %state.mount_prefix(), columns = ?want, "optional columns switched");
+}
+
 /// Brings the optional columns of a volume no tail runs for (a Snapshot,
 /// whose tail stopped) in line with the options, as the tail's
 /// [`ColumnBuilder`] does for a live one: a column switched off is freed at
@@ -657,7 +674,7 @@ fn spawn_columns_without_tail(state: Arc<VolumeState>) {
 /// for a specific reason: a volume has exactly one writer, this tail thread. An
 /// upgradable read lets queries keep reading throughout while excluding any
 /// other writer, and the upgrade to exclusive covers only the column writes.
-fn compact_index(state: &VolumeState) {
+pub(crate) fn compact_index(state: &VolumeState) {
     let started = Instant::now();
     let guard = state.index.upgradable_read();
     let Some(plan) = guard.plan_compaction() else {
@@ -700,7 +717,7 @@ fn compact_index(state: &VolumeState) {
 /// Merges the names interned since the last merge into the name order, off
 /// the write lock as [`compact_index`] does: the merge walks every name, 25
 /// ms on 1.6M names, and ran under the write lock every 1,600 new names.
-fn merge_names(state: &VolumeState) {
+pub(crate) fn merge_names(state: &VolumeState) {
     let guard = state.index.upgradable_read();
     let Some(plan) = guard.plan_name_merge() else {
         return;
@@ -1158,21 +1175,42 @@ fn wait_for_journal(
     }
 }
 
-/// Publishes a built index with the flags that describe it, under the index
-/// write lock, then the phase its journal gives it. Returns the cursor to tail
+/// Publishes a built index with the phase its journal gives it. Returns the cursor to tail
 /// from, `None` when there is no journal to tail.
 fn install(
     state: &VolumeState,
     built: bootstrap::BuiltIndex,
     journal: JournalSetup,
 ) -> Option<JournalInfo> {
+    let cursor = journal.cursor();
+    let journal_max = cursor.map(|c| c.maximum_size);
+    let pending = built.metadata_pending;
+    install_index(
+        state,
+        built.index,
+        pending,
+        journal_max,
+        journal.built_phase(),
+    );
+    cursor
+}
+
+/// Puts `built` in place of the volume's index, with the flags that describe
+/// it under the index write lock, then the phase.
+pub(crate) fn install_index(
+    state: &VolumeState,
+    built: VolumeIndex,
+    metadata_pending: bool,
+    journal_max: Option<u64>,
+    phase: VolumePhase,
+) {
     let generation = {
         let mut index = state.index.write();
         let before = index.generation();
-        *index = built.index;
+        *index = built;
         index.continue_generation(before);
-        *state.metadata_pending.write() = built.metadata_pending;
-        *state.journal_max_bytes.write() = journal.cursor().map(|c| c.maximum_size);
+        *state.metadata_pending.write() = metadata_pending;
+        *state.journal_max_bytes.write() = journal_max;
         state.indexed.store(true, Ordering::Release);
         // Invalidate the scope cache while the index write lock is held: its
         // EntryIdx values belong to the old generation. Clearing it here
@@ -1183,7 +1221,7 @@ fn install(
         *state.scope_cache.lock() = None;
         index.generation()
     };
-    *state.phase.write() = journal.built_phase();
+    *state.phase.write() = phase;
     // The build summed its folders as the setting stood; one changed since
     // is applied now, before watchers are told, so the generation they see
     // is the last.
@@ -1191,7 +1229,6 @@ fn install(
     // Told after the phase, so a watcher that asks again at once finds the
     // volume complete.
     state.publish(generation.max(state.index.read().generation()));
-    journal.cursor()
 }
 
 /// Sleeps up to `total`, waking early if `stop` flips. Plain `sleep` here
@@ -1341,6 +1378,10 @@ mod tests {
         VolumeState {
             guid: r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".to_string(),
             mounts: vec![r"C:\".to_string()],
+            kind: crate::volume_state::VolumeKind::Ntfs,
+            filesystem: "NTFS".to_string(),
+            walks: Default::default(),
+            walk: Default::default(),
             index: RwLock::new(VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse())),
             phase: RwLock::new(phase),
             metadata_pending: RwLock::new(true),

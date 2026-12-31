@@ -7,10 +7,11 @@
 //! stays `Sync` and can be shared across the tokio runtime via `Arc`.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use goz_core::index::{Columns, FrnMap, NTFS_ROOT_FRN, VolumeIndex};
+use goz_core::index::{Columns, FrnMap, NTFS_ROOT_FRN, VolumeIndex, WALK_ROOT_FRN};
+use goz_core::proto::WalkInfo;
 use goz_core::types::{EntryIdx, VolumePhase};
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use tokio::sync::watch;
@@ -39,11 +40,30 @@ pub(crate) struct ScopeCache {
     pub entry: EntryIdx,
 }
 
+/// How a volume is indexed and kept current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VolumeKind {
+    /// NTFS: from the MFT, then the USN journal (see [`crate::tail`]).
+    Ntfs,
+    /// Folder by folder, then change notifications (see
+    /// [`crate::walk_tail`]). Its ids are minted: they are no file IDs, and
+    /// must never be used to open a file.
+    Walked,
+}
+
 /// Live state for one indexed volume, shared between its tail thread and the
 /// query server.
 pub(crate) struct VolumeState {
     pub guid: String,
     pub mounts: Vec<String>,
+    pub kind: VolumeKind,
+    /// The filesystem's name as Windows gives it.
+    pub filesystem: String,
+    /// Builds of a walked volume's index so far: what sets the ids of one
+    /// apart from those of the next.
+    pub walks: AtomicU16,
+    /// What a walked volume's tail says of itself, for `--status`.
+    pub walk: Mutex<WalkInfo>,
     pub index: RwLock<VolumeIndex>,
     pub phase: RwLock<VolumePhase>,
     /// Whether the index's last build left sizes and dates unread (the
@@ -84,13 +104,27 @@ pub(crate) struct ColumnBuild {
 }
 
 impl VolumeState {
-    /// A volume just found: an empty index, `Bootstrapping` until its tail
+    /// A volume just found, without an MFT: as [`Self::found`], to be walked.
+    pub(crate) fn found_walked(guid: String, mounts: Vec<String>, filesystem: String) -> Self {
+        Self {
+            kind: VolumeKind::Walked,
+            filesystem,
+            index: RwLock::new(VolumeIndex::new(WALK_ROOT_FRN, FrnMap::sparse())),
+            ..Self::found(guid, mounts)
+        }
+    }
+
+    /// An NTFS volume just found: an empty index, `Bootstrapping` until its tail
     /// has built one. Served at once, so its results are flagged incomplete
     /// rather than missing.
     pub(crate) fn found(guid: String, mounts: Vec<String>) -> Self {
         Self {
             guid,
             mounts,
+            kind: VolumeKind::Ntfs,
+            filesystem: "NTFS".into(),
+            walks: AtomicU16::new(0),
+            walk: Mutex::new(WalkInfo::default()),
             index: RwLock::new(VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse())),
             phase: RwLock::new(VolumePhase::Bootstrapping),
             metadata_pending: RwLock::new(false),

@@ -28,7 +28,10 @@ use goz_core::query::{
     sort_extension,
 };
 use goz_core::types::{EntryIdx, Frn, SortDir, SortKey, SortSpec};
-use goz_winfs::{PipeSecurity, VolumeHint, basic_info, build_pipe_security};
+use goz_core::wtf8;
+use goz_winfs::{
+    FileBasic, PipeSecurity, VolumeHint, basic_info, basic_info_by_path, build_pipe_security,
+};
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -37,7 +40,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::config::{self, ConfigStore};
 use crate::local_clock::MachineClock;
-use crate::volume_state::{VolumeRegistry, VolumeSet, VolumeState};
+use crate::volume_state::{VolumeKind, VolumeRegistry, VolumeSet, VolumeState};
 use crate::watch::Watchers;
 
 /// Cap on concurrently-served pipe connections. A silent/hostile local client
@@ -795,7 +798,7 @@ fn stream_query_binary(
         }
     }
     let want_cols = q.want_ctime || q.want_atime || q.want_attrib || q.want_rtime;
-    let mut hints: Vec<Option<Option<VolumeHint>>> = Vec::new();
+    let mut readers: Vec<Option<Option<DiskReader>>> = Vec::new();
 
     let prefixes: Vec<&str> = vols.iter().map(|v| v.mount_prefix()).collect();
     let turn = match q.sort.key {
@@ -897,14 +900,15 @@ fn stream_query_binary(
         }
         drop(guards);
         if want_cols {
-            if hints.len() < vols.len() {
-                hints.resize_with(vols.len(), || None);
+            if readers.len() < vols.len() {
+                readers.resize_with(vols.len(), || None);
             }
             for row in &mut pending {
                 if !row.need.is_empty() {
-                    let hint = hints[row.run]
-                        .get_or_insert_with(|| VolumeHint::open(&vols[row.run].guid).ok());
-                    fill_from_disk(row, hint.as_ref());
+                    let vol = &vols[row.run];
+                    let reader = readers[row.run].get_or_insert_with(|| DiskReader::open(vol));
+                    let rel = &paths[row.path.start + vol.mount_prefix().len()..row.path.end];
+                    fill_from_disk(row, reader.as_ref(), rel);
                 }
                 push_item_with(
                     &mut out,
@@ -1031,10 +1035,39 @@ fn row_columns(
     (cols, need)
 }
 
-/// Reads the columns `row` still needs from disk, by its FRN; a file that
-/// cannot be read keeps `None`.
-fn fill_from_disk(row: &mut PendingRow, hint: Option<&VolumeHint>) {
-    let Some(info) = hint.and_then(|h| basic_info(h, row.frn.0)) else {
+/// Reads the basic information of a volume's files from disk: by FRN on NTFS,
+/// by path on a walked volume, whose ids are no file IDs.
+enum DiskReader {
+    ById(VolumeHint),
+    /// The path every file is under, with its trailing separator.
+    ByPath(Vec<u16>),
+}
+
+impl DiskReader {
+    fn open(vol: &VolumeState) -> Option<Self> {
+        match vol.kind {
+            VolumeKind::Ntfs => VolumeHint::open(&vol.guid).ok().map(Self::ById),
+            VolumeKind::Walked => Some(Self::ByPath(vol.guid.encode_utf16().collect())),
+        }
+    }
+
+    /// Reads the file `frn`, at `rel` from the volume's root.
+    fn read(&self, frn: Frn, rel: &[u8]) -> Option<FileBasic> {
+        match self {
+            Self::ById(hint) => basic_info(hint, frn.0),
+            Self::ByPath(root) => {
+                let mut path = root.clone();
+                path.extend(wtf8::to_utf16(rel));
+                basic_info_by_path(&path)
+            }
+        }
+    }
+}
+
+/// Reads the columns `row` still needs from disk; `rel` is its path from the
+/// volume's root. A file that cannot be read keeps `None`.
+fn fill_from_disk(row: &mut PendingRow, reader: Option<&DiskReader>, rel: &[u8]) {
+    let Some(info) = reader.and_then(|r| r.read(row.frn, rel)) else {
         return;
     };
     let date = |ft: i64| (ft > 0).then_some(ft);
@@ -1063,31 +1096,48 @@ fn scope_in(
     }
 }
 
-/// Reads from disk, by FRN and with the index lock released, the basic
+/// Reads from disk, with the index lock released, the basic
 /// information of the entries `refs` holds, for the second search of a
 /// query that needs a column the index does not hold. Stops with the
 /// budget; a file that cannot be read is left out, and reads as unknown.
 fn read_disk(vol: &VolumeState, refs: &[HitRef], budget: &Budget) -> Result<DiskProps, Stopped> {
     let mut props = DiskProps::new();
-    let Ok(hint) = VolumeHint::open(&vol.guid) else {
+    let Some(reader) = DiskReader::open(vol) else {
         tracing::debug!(volume = %vol.mount_prefix(), "no volume hint; columns read as unknown");
         return Ok(props);
     };
-    for (i, r) in refs.iter().enumerate() {
-        if i % 64 == 0 && budget.check() {
+    let by_path = matches!(reader, DiskReader::ByPath(_));
+    for refs in refs.chunks(64) {
+        if budget.check() {
             return Err(Stopped);
         }
-        if let Some(b) = basic_info(&hint, r.frn.0) {
-            props.insert(
-                r.idx,
-                r.frn,
-                BasicInfo {
-                    ctime: b.ctime_ft,
-                    atime: b.atime_ft,
-                    mtime: b.mtime_ft,
-                    attributes: b.attributes,
-                },
-            );
+        let mut paths = vec![Vec::new(); if by_path { refs.len() } else { 0 }];
+        if by_path {
+            let index = vol.index.read();
+            for (path, r) in paths.iter_mut().zip(refs) {
+                // One removed since keeps an empty path, and is not read.
+                if index.entry_if_frn(r.idx, r.frn).is_some() {
+                    index.path_of(r.idx, path);
+                }
+            }
+        }
+        for (i, r) in refs.iter().enumerate() {
+            let rel = paths.get(i).map_or(&[][..], Vec::as_slice);
+            if by_path && rel.is_empty() {
+                continue;
+            }
+            if let Some(b) = reader.read(r.frn, rel) {
+                props.insert(
+                    r.idx,
+                    r.frn,
+                    BasicInfo {
+                        ctime: b.ctime_ft,
+                        atime: b.atime_ft,
+                        mtime: b.mtime_ft,
+                        attributes: b.attributes,
+                    },
+                );
+            }
         }
     }
     Ok(props)
@@ -1105,6 +1155,7 @@ fn features(volumes: &VolumeSet) -> Vec<String> {
         feature::SORT_EXTENSION,
         feature::COLUMNS,
         feature::CONFIG,
+        feature::FAT_VOLUMES,
         feature::SORT_DATE_CREATED,
         feature::SORT_DATE_ACCESSED,
         feature::SORT_ATTRIBUTES,
@@ -1156,6 +1207,9 @@ fn set_config(
             // Snapshot has no tail, so its switch runs here.
             if Columns::of_config(&before) != Columns::of_config(&now) {
                 crate::tail::switch_columns_without_tail(volumes);
+            }
+            if before.index_fat_volumes != now.index_fat_volumes {
+                crate::supervisor::list_volumes_now();
             }
             Response::Config(now)
         }
@@ -1335,6 +1389,8 @@ fn build_status(volumes: &VolumeSet) -> DaemonStatus {
                     frn_map_kind: mem.frn_map_kind.to_string(),
                 }),
                 columns,
+                filesystem: v.filesystem.clone(),
+                walk: (v.kind == VolumeKind::Walked).then(|| *v.walk.lock()),
             }
         })
         .collect();
@@ -1738,6 +1794,10 @@ mod tests {
         Arc::new(VolumeState {
             guid: r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".to_string(),
             mounts: vec![mount.to_string()],
+            kind: crate::volume_state::VolumeKind::Ntfs,
+            filesystem: "NTFS".to_string(),
+            walks: Default::default(),
+            walk: Default::default(),
             index: RwLock::new(index),
             phase: RwLock::new(phase),
             metadata_pending: RwLock::new(false),
@@ -2685,6 +2745,7 @@ mod tests {
                 "sort:extension",
                 "columns",
                 "config",
+                "volumes:fat",
                 "sort:date_created",
                 "sort:date_accessed",
                 "sort:attributes",
@@ -3217,6 +3278,60 @@ mod tests {
         assert_eq!(total("a.log attrib:rha"), 1);
         assert_eq!(total("a.log attrib:rs"), 0);
         assert_eq!(total("a.log !attrib:s"), 1);
+    }
+
+    /// On a walked volume a column the index does not hold is read by path,
+    /// for a page's rows and for a search on it. Its ids are no file IDs.
+    #[test]
+    fn a_walked_volumes_columns_are_read_by_path() {
+        use goz_core::index::{ListedEntry, StatInfo, WALK_ROOT_FRN};
+        let dir = std::env::temp_dir().join(format!("goz-by-path-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("here.txt"), "x").unwrap();
+        let vol = VolumeState::found_walked(
+            format!(r"\\?\{}\", dir.display()),
+            vec![r"X:\".into()],
+            "exFAT".into(),
+        );
+        let mut id = 1;
+        let mut list = |folder: Frn, names: &[(&str, u32)]| {
+            let entries: Vec<ListedEntry> = names
+                .iter()
+                .map(|&(name, attributes)| ListedEntry {
+                    name: name.into(),
+                    name_lossy: false,
+                    stat: StatInfo {
+                        attributes,
+                        ..StatInfo::default()
+                    },
+                })
+                .collect();
+            let mut mint = || {
+                id += 1;
+                Frn(id)
+            };
+            let mut index = vol.index.write();
+            let out = index.reconcile_listing(folder, &entries, 0, &mut mint);
+            out.unwrap().new_folders
+        };
+        let sub = list(WALK_ROOT_FRN, &[("sub", 0x10)])[0];
+        list(sub, &[("here.txt", 0x20), ("gone.txt", 0x20)]);
+        let vols: VolumeSet = Arc::new(vec![Arc::new(vol)]);
+
+        let mut q = query(".txt");
+        q.want_ctime = true;
+        let pages = results(&encode_query_binary(&vols, q));
+        let created: Vec<_> = pages[0]
+            .items
+            .iter()
+            .map(|i| (i.path.as_str(), i.ctime_ft.is_some()))
+            .collect();
+        let want = [(r"X:\sub\gone.txt", false), (r"X:\sub\here.txt", true)];
+        assert_eq!(created, want);
+        let total = |q: &str| results(&encode_query_binary(&vols, query(q)))[0].total;
+        assert_eq!(total(".txt dc:>2020"), 1);
+        assert_eq!(total(".txt dc:unknown"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn delete_record(frn: u64) -> ParsedUsnRecord {

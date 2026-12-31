@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::volume_state::VolumeKind;
 use anyhow::{Context, Result, bail};
 use goz_core::index::{Column, Columns, FrnMap, NTFS_ROOT_FRN, VolumeIndex};
 use goz_core::layout::{RECOMMENDED_LAYOUT_FLAGS, walk_layout_buffer};
@@ -63,15 +64,25 @@ pub(crate) fn list_volumes() -> Result<Vec<VolumeInfo>> {
     enumerate_volumes().context("enumerating volumes")
 }
 
-/// Whether goz indexes `vol`: a fixed NTFS volume.
-pub(crate) fn indexable(vol: &VolumeInfo) -> bool {
-    vol.is_fixed && vol.is_ntfs()
+/// How goz indexes `vol`, `None` when it does not: a fixed NTFS volume, or
+/// with `fat` a fixed exFAT or FAT32 one that is mounted. One that is not is
+/// a system partition: the EFI one is FAT32 on every machine.
+pub(crate) fn kind_of(vol: &VolumeInfo, fat: bool) -> Option<VolumeKind> {
+    match vol.filesystem.as_str() {
+        _ if !vol.is_fixed => None,
+        "NTFS" => Some(VolumeKind::Ntfs),
+        "exFAT" | "FAT32" if fat && !vol.mounts.is_empty() => Some(VolumeKind::Walked),
+        _ => None,
+    }
 }
 
 /// Bootstraps every fixed NTFS volume once, for `gozd scan`. A volume that
 /// fails is logged and left out rather than aborting the whole run.
 pub(crate) fn scan_all() -> Result<Vec<BootstrappedVolume>> {
-    let targets: Vec<VolumeInfo> = list_volumes()?.into_iter().filter(indexable).collect();
+    let targets: Vec<VolumeInfo> = list_volumes()?
+        .into_iter()
+        .filter(|v| kind_of(v, false).is_some())
+        .collect();
     if targets.is_empty() {
         bail!("no fixed NTFS volumes found");
     }

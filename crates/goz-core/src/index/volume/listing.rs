@@ -290,7 +290,7 @@ mod tests {
         let mut ix = VolumeIndex::new(WALK_ROOT_FRN, FrnMap::sparse());
         let mut e = listed("a", false, 1);
         (e.stat.ctime, e.stat.atime) = (7, 8);
-        let mut read = |ix: &mut VolumeIndex, e: &ListedEntry, now: i64| {
+        let read = |ix: &mut VolumeIndex, e: &ListedEntry, now: i64| {
             let e = std::slice::from_ref(e);
             let out = ix.reconcile_listing(WALK_ROOT_FRN, e, now, &mut || Frn(2));
             out.unwrap().changed

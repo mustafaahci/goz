@@ -332,6 +332,8 @@ fn status(columns: Vec<ColumnStatus>) -> DaemonStatus {
             link_reconciles_dropped: 0,
             memory: Some(VolumeMemory::default()),
             columns,
+            filesystem: "NTFS".into(),
+            walk: None,
         }],
         volumes_incomplete: false,
         process_working_set: 1,
@@ -393,6 +395,7 @@ fn every_new_frame_round_trips() {
         feature::INDEXED_DATE_ACCESSED,
         feature::INDEXED_ATTRIBUTES,
         feature::INDEXED_RECENT_CHANGES,
+        feature::FAT_VOLUMES,
         feature::CONFIG,
     ]
     .map(String::from)

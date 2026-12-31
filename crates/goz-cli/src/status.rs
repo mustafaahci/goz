@@ -40,6 +40,31 @@ fn volume(out: &mut String, v: &VolumeStatus) {
     if let Some(bytes) = v.journal_max_bytes {
         let _ = writeln!(out, "           journal max {} MiB", bytes / (1024 * 1024));
     }
+    if let Some(w) = &v.walk {
+        let read = match w.scanned_ft {
+            Some(_) => format!("every folder read in {:.1} s", w.scan_ms as f64 / 1e3),
+            None => "reading every folder".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "           {}: {read}, then followed by change notifications",
+            v.filesystem
+        );
+        if w.pending_folders > 0 {
+            let _ = writeln!(
+                out,
+                "           {} folder(s) waiting to be read",
+                w.pending_folders
+            );
+        }
+        if w.changes_lost > 0 {
+            let _ = writeln!(
+                out,
+                "           changes lost {} time(s); every folder is read again after each",
+                w.changes_lost
+            );
+        }
+    }
     // Orphans and a parent cycle make every query walk each candidate's
     // parent chain; a healthy volume has neither, so say when it does.
     if v.has_orphans {
@@ -130,6 +155,7 @@ fn volume(out: &mut String, v: &VolumeStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goz_core::proto::WalkInfo;
     use goz_core::types::VolumePhase;
 
     fn healthy() -> VolumeStatus {
@@ -150,6 +176,8 @@ mod tests {
             link_reconciles_dropped: 0,
             memory: None,
             columns: Vec::new(),
+            filesystem: "NTFS".into(),
+            walk: None,
         }
     }
 
@@ -174,6 +202,35 @@ mod tests {
             report(healthy()),
             format!("gozd status: 1 volume(s)\n{line}")
         );
+    }
+
+    /// A volume without a journal says how it is followed, and what waits only
+    /// when something does.
+    #[test]
+    fn a_walked_volume_says_how_it_is_followed() {
+        let walked = |walk| {
+            report(VolumeStatus {
+                filesystem: "exFAT".into(),
+                walk: Some(walk),
+                ..healthy()
+            })
+        };
+        let mut walk = WalkInfo {
+            scanned_ft: Some(1),
+            scan_ms: 1_250,
+            ..WalkInfo::default()
+        };
+        let quiet = walked(walk);
+        assert!(
+            quiet.ends_with(
+                "exFAT: every folder read in 1.2 s, then followed by change notifications\n"
+            ),
+            "{quiet}"
+        );
+        (walk.pending_folders, walk.changes_lost) = (3, 2);
+        let busy = walked(walk);
+        assert!(busy.contains("3 folder(s) waiting"), "{busy}");
+        assert!(busy.contains("changes lost 2 time(s)"), "{busy}");
     }
 
     /// A parent cycle gets its own line, apart from orphans, below the

@@ -113,6 +113,9 @@ pub mod feature {
     pub const INDEXED_ATTRIBUTES: &str = "indexed:attributes";
     /// Recent changes are indexed and settled.
     pub const INDEXED_RECENT_CHANGES: &str = "indexed:recent_changes";
+    /// The option `index_fat_volumes` is understood, and `VolumeStatus` says
+    /// how a volume is followed.
+    pub const FAT_VOLUMES: &str = "volumes:fat";
     /// `Request::GetConfig` and `Request::SetConfig` are understood.
     pub const CONFIG: &str = "config";
 }
@@ -134,6 +137,9 @@ pub struct IndexConfig {
     pub fast_date_accessed_sort: bool,
     pub fast_attributes_sort: bool,
     pub fast_extension_sort: bool,
+    /// Index fixed exFAT and FAT32 volumes too. Not one of Everything's
+    /// names.
+    pub index_fat_volumes: bool,
 }
 
 impl Default for IndexConfig {
@@ -152,13 +158,14 @@ impl Default for IndexConfig {
             fast_date_accessed_sort: false,
             fast_attributes_sort: false,
             fast_extension_sort: false,
+            index_fat_volumes: false,
         }
     }
 }
 
 /// Every option's key, Everything's spelling, in the order the options
 /// page lists them.
-pub const CONFIG_KEYS: [&str; 11] = [
+pub const CONFIG_KEYS: [&str; 12] = [
     "index_folder_size",
     "index_date_created",
     "fast_date_created_sort",
@@ -170,6 +177,7 @@ pub const CONFIG_KEYS: [&str; 11] = [
     "fast_size_sort",
     "fast_date_modified_sort",
     "fast_extension_sort",
+    "index_fat_volumes",
 ];
 
 impl IndexConfig {
@@ -201,6 +209,7 @@ impl IndexConfig {
             "fast_date_accessed_sort" => &mut self.fast_date_accessed_sort,
             "fast_attributes_sort" => &mut self.fast_attributes_sort,
             "fast_extension_sort" => &mut self.fast_extension_sort,
+            "index_fat_volumes" => &mut self.index_fat_volumes,
             _ => return None,
         })
     }
@@ -244,6 +253,8 @@ pub struct ConfigChange {
     pub fast_attributes_sort: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_extension_sort: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_fat_volumes: Option<bool>,
 }
 
 impl ConfigChange {
@@ -269,6 +280,7 @@ impl ConfigChange {
             "fast_date_accessed_sort" => &mut self.fast_date_accessed_sort,
             "fast_attributes_sort" => &mut self.fast_attributes_sort,
             "fast_extension_sort" => &mut self.fast_extension_sort,
+            "index_fat_volumes" => &mut self.index_fat_volumes,
             _ => return None,
         })
     }
@@ -532,6 +544,30 @@ pub struct VolumeStatus {
     /// daemon predating the field.
     #[serde(default)]
     pub columns: Vec<ColumnStatus>,
+    /// The filesystem's name as Windows gives it (`NTFS`, `exFAT`, `FAT32`);
+    /// empty from a daemon predating the field.
+    #[serde(default)]
+    pub filesystem: String,
+    /// For a volume without a USN journal, how it is kept current instead;
+    /// `None` for one with.
+    #[serde(default)]
+    pub walk: Option<WalkInfo>,
+}
+
+/// How a volume without a USN journal is kept current: every folder is read
+/// once, then change notifications say which to read again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WalkInfo {
+    /// When every folder had last been read, a FILETIME; `None` until then.
+    pub scanned_ft: Option<i64>,
+    /// How long that took.
+    pub scan_ms: u64,
+    /// Folders waiting to be read.
+    pub pending_folders: u64,
+    /// How often changes came faster than Windows keeps them. Each time every
+    /// folder is read again, and the volume is not live until then.
+    pub changes_lost: u64,
 }
 
 /// One optional column of a volume's index.
@@ -892,6 +928,13 @@ mod tests {
                     of: 9,
                     bytes: 18,
                 }],
+                filesystem: "exFAT".into(),
+                walk: (i % 2 == 0).then_some(WalkInfo {
+                    scanned_ft: Some(i as i64),
+                    scan_ms: 3,
+                    pending_folders: 4,
+                    changes_lost: 5,
+                }),
             })
             .collect();
         rt_response(&Response::Status(DaemonStatus {
@@ -1009,6 +1052,7 @@ mod tests {
         .expect("an older status");
         assert!(v.has_orphans);
         assert!(!v.has_parent_cycle);
+        assert!(v.filesystem.is_empty() && v.walk.is_none());
     }
 
     #[test]

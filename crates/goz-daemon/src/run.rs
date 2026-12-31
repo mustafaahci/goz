@@ -18,7 +18,7 @@ pub(crate) struct Engine {
     pub supervisor: Supervisor,
 }
 
-/// Lists the machine's volumes and starts indexing every fixed NTFS one,
+/// Lists the machine's volumes and starts indexing those goz indexes,
 /// returning before any is indexed.
 ///
 /// Each volume is in the registry as `Bootstrapping` before this returns, so
@@ -31,8 +31,9 @@ pub(crate) fn start_engine() -> Result<Engine> {
     let options = crate::config::init().get();
     tracing::info!(?options, "index options");
     let listed = bootstrap::list_volumes()?;
-    if !listed.iter().any(bootstrap::indexable) {
-        bail!("no fixed NTFS volumes found");
+    let fat = options.index_fat_volumes;
+    if !listed.iter().any(|v| bootstrap::kind_of(v, fat).is_some()) {
+        bail!("no fixed volumes to index found");
     }
     let volumes = Arc::new(VolumeRegistry::default());
     crate::folder_sizes::set(&volumes.current(), options.index_folder_size);

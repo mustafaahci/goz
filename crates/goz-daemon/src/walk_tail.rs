@@ -1,0 +1,836 @@
+//! The tail of a volume without an MFT or a USN journal (exFAT, FAT32): one
+//! dedicated OS thread that reads every folder into the index, then keeps it
+//! live from change notifications, reading again only the folders that
+//! changed.
+//!
+//! [`TreeSync`] decides what to read and what a change means; this thread is
+//! its caller, and does the I/O in the order it asks for. The watch opens
+//! before the first folder is read, so no change falls between the two.
+//!
+//! When Windows loses changes any folder may differ. The volume then reports
+//! `Rescanning`, stays searchable, and once whatever wrote so much is done
+//! every folder is read again into the same index. How soon is
+//! [`LossPolicy`]'s to say.
+//!
+//! No index lock is held across disk I/O: a listing runs with none and is
+//! applied under a short write lock.
+//!
+//! Folders are followed without a check for reparse points, which these
+//! filesystems do not have.
+
+use std::ffi::OsString;
+use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use goz_core::index::{
+    Column, Columns, FrnMap, ListedEntry, ListingOutcome, StatInfo, VolumeIndex, WALK_ROOT_FRN,
+};
+use goz_core::notify::{self, Action, Change};
+use goz_core::treesync::{Listing, Timing, TreeSync};
+use goz_core::types::VolumePhase;
+use goz_core::wtf8;
+use goz_winfs::{DirWatch, WatchRead};
+
+use crate::local_clock::now_filetime;
+use crate::pulse::TailPulse;
+use crate::tail::{self, TailHandle};
+use crate::volume_state::{ColumnBuild, VolumeState};
+
+/// How much Windows holds between two polls. More changes than fit are lost
+/// and cost a read of every folder. 20,000 files created with nobody reading
+/// overflow it; polled between folders it is emptied every few milliseconds.
+const WATCH_BUFFER: u32 = 256 * 1024;
+
+/// The longest wait for changes, and so for the stop flag to be seen.
+const IDLE_POLL: Duration = Duration::from_millis(250);
+
+/// A folder is read once it has been quiet for a moment, so a burst of changes
+/// costs one listing, and every two seconds while it never is. A folder that
+/// cannot be read is tried again soon, and in the end twice a minute.
+const TIMING: Timing = Timing {
+    quiet: 200,
+    max_delay: 2_000,
+    retry: 30_000,
+};
+
+/// How old a change may get, in ms, before the volume stops claiming to be
+/// `Live`. Above [`Timing::max_delay`] and a listing, or a folder written to
+/// steadily would flip the phase on every read.
+const CATCH_UP_GRACE: u64 = 5_000;
+
+/// Starts the tail of a walked volume. Its first act is a full build, whether
+/// the volume was just found or its last tail stopped.
+pub(crate) fn spawn(state: Arc<VolumeState>) -> io::Result<TailHandle> {
+    let mount = state.mount_prefix().to_string();
+    // The volume's own path rather than a drive letter: that can change, and
+    // the `\\?\` form lets a path be as long as it likes.
+    let root = state.guid.clone();
+    tail::spawn_thread(mount, move |stop, pulse| {
+        run(&state, &root, stop, pulse, crate::config::wanted_columns);
+    })
+}
+
+/// Indexes the folder `root` as the volume `state` and follows it until
+/// `stop`, or until it can no longer be watched, which leaves it `Offline`.
+fn run(
+    state: &VolumeState,
+    root: &str,
+    stop: &AtomicBool,
+    pulse: &TailPulse,
+    columns: impl Fn() -> Columns,
+) {
+    let failed = |what: &str, e: &dyn std::fmt::Display| {
+        tracing::warn!(volume = %state.mount_prefix(), error = %e, "{what}; its tail is stopping");
+        *state.phase.write() = VolumePhase::Offline;
+    };
+    *state.phase.write() = if state.indexed.load(Ordering::Acquire) {
+        VolumePhase::Rescanning
+    } else {
+        VolumePhase::Bootstrapping
+    };
+    let watch = match DirWatch::open(root, WATCH_BUFFER) {
+        Ok(watch) => watch,
+        Err(e) => return failed("the volume cannot be watched for changes", &e),
+    };
+    let build = state.walks.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let mut tail = WalkTail {
+        state,
+        root: root.encode_utf16().collect(),
+        stop,
+        pulse,
+        clock: Instant::now(),
+        watch,
+        sync: TreeSync::new(build, TIMING, 0),
+        losses: LossPolicy::default(),
+        reading_all: None,
+    };
+    match tail.build(columns()) {
+        Ok(true) => {}
+        Ok(false) => return, // stopped
+        Err(e) => return failed("the volume could not be read", &e),
+    }
+    if let Err(e) = tail.follow(columns) {
+        failed("the volume can no longer be watched for changes", &e);
+    }
+}
+
+/// The index a step works on: one being built, which nothing else sees, or the
+/// one served, under its write lock.
+trait IndexAccess {
+    fn with<R>(&mut self, f: impl FnOnce(&mut VolumeIndex) -> R) -> R;
+}
+
+impl IndexAccess for VolumeIndex {
+    fn with<R>(&mut self, f: impl FnOnce(&mut VolumeIndex) -> R) -> R {
+        f(self)
+    }
+}
+
+impl IndexAccess for &VolumeState {
+    fn with<R>(&mut self, f: impl FnOnce(&mut VolumeIndex) -> R) -> R {
+        f(&mut self.write_index())
+    }
+}
+
+struct WalkTail<'a> {
+    state: &'a VolumeState,
+    /// The path every other is under, with its trailing separator.
+    root: Vec<u16>,
+    stop: &'a AtomicBool,
+    pulse: &'a TailPulse,
+    clock: Instant,
+    watch: DirWatch,
+    sync: TreeSync,
+    losses: LossPolicy,
+    /// When the read of every folder now under way began.
+    reading_all: Option<Instant>,
+}
+
+impl WalkTail<'_> {
+    /// Milliseconds since the tail started: the clock of everything here.
+    fn now(&self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Reads the whole volume into an index of its own and serves it. `false`
+    /// when stopped first.
+    fn build(&mut self, columns: Columns) -> Result<bool> {
+        let mut index = VolumeIndex::new(WALK_ROOT_FRN, FrnMap::sparse());
+        for c in columns.iter() {
+            index.set_column(c, true);
+        }
+        self.reading_all = Some(Instant::now());
+        // No date recently changed: what is already there did not just change.
+        while !self.stopping() && self.step(&mut index, 0)?.is_some() {}
+        if self.stopping() {
+            return Ok(false);
+        }
+        // Nothing but the root means it could not be read, or that the volume
+        // is empty.
+        if self.sync.failed_in_a_row() > 0 && index.folders().nth(1).is_none() {
+            bail!("its root folder cannot be listed");
+        }
+        for c in columns.iter() {
+            index.settle_column(c);
+        }
+        index.optimize_storage();
+        crate::folder_sizes::on_build(&mut index, false);
+        self.end_read_all();
+        tail::install_index(self.state, index, false, None, self.phase());
+        // The heap of this thread lives on as the tail's: give back what the
+        // build is done with.
+        // SAFETY: mi_collect takes no pointers and is safe from any thread.
+        unsafe { libmimalloc_sys::mi_collect(true) };
+        self.publish_status();
+        self.log_read("volume indexed; watching it for changes");
+        Ok(true)
+    }
+
+    /// Keeps the index equal to the volume until stopped.
+    fn follow(&mut self, columns: impl Fn() -> Columns) -> Result<()> {
+        let mut index = self.state;
+        while !self.stopping() {
+            self.pulse.beat();
+            self.follow_columns(columns());
+            if self.losses.take_due(self.now()) {
+                tracing::info!(volume = %self.state.mount_prefix(), "reading every folder again after lost changes");
+                self.read_all();
+            }
+            let wait = match self.sync.next_due(self.now()) {
+                Some(ms) => IDLE_POLL.min(Duration::from_millis(ms)),
+                None => IDLE_POLL,
+            };
+            self.drain(&mut index, wait)?;
+            if self.sync.next_due(self.now()) == Some(0)
+                && let Some(out) = self.step(&mut index, now_filetime())?
+            {
+                if out.wants_merge {
+                    tail::merge_names(self.state);
+                }
+                if out.wants_compact {
+                    tail::compact_index(self.state);
+                }
+            }
+            if self.reading_all.is_some() && self.sync.is_built() {
+                let mut index = self.state.index.write();
+                for c in index.columns().iter() {
+                    index.settle_column(c);
+                }
+                drop(index);
+                *self.state.column_build.lock() = ColumnBuild::default();
+                self.end_read_all();
+                self.log_read("every folder read again");
+            }
+            self.publish_status();
+        }
+        Ok(())
+    }
+
+    /// Reads the next folder due and applies what it holds; `None` when none
+    /// is due.
+    ///
+    /// The watch is drained before the folder is chosen and again before its
+    /// listing is used, which [`TreeSync`] relies on.
+    fn step(
+        &mut self,
+        index: &mut impl IndexAccess,
+        now_ft: i64,
+    ) -> Result<Option<ListingOutcome>> {
+        self.pulse.beat();
+        self.drain(index, Duration::ZERO)?;
+        let now = self.now();
+        let Some(job) = index.with(|ix| self.sync.next_job(ix, now)) else {
+            return Ok(None);
+        };
+        let listing = self.list(&job.path);
+        let losses = self.losses.count;
+        self.drain(index, Duration::ZERO)?;
+        // With changes lost, the folder's path may name another by now: the
+        // job is left, and the folder waits again.
+        if self.losses.count != losses || self.stopping() {
+            return Ok(Some(ListingOutcome::default()));
+        }
+        let now = self.now();
+        Ok(Some(
+            index.with(|ix| self.sync.apply(ix, listing, now_ft, now)),
+        ))
+    }
+
+    /// Hands every change there is to [`TreeSync`], waiting up to `wait` for
+    /// the first.
+    fn drain(&mut self, index: &mut impl IndexAccess, mut wait: Duration) -> Result<()> {
+        while !self.stopping() {
+            let changes = match self.watch.poll(wait)? {
+                WatchRead::Idle => break,
+                WatchRead::Changes(buf) => notify::parse(buf).map_err(|e| e.to_string()),
+                WatchRead::Overflow => Err("more came than its buffer holds".to_string()),
+            };
+            wait = Duration::ZERO;
+            self.pulse.beat();
+            let now = self.now();
+            match changes {
+                Ok(changes) => {
+                    self.losses.changed(now);
+                    index.with(|ix| self.sync.on_changes(ix, &changes, now));
+                    self.expand_short_names(index, now);
+                }
+                Err(why) => {
+                    self.losses.lost(now);
+                    tracing::warn!(volume = %self.state.mount_prefix(), why, "changes were lost; every folder will be read again");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports again, by its long name, a change that named a folder by its
+    /// short one.
+    fn expand_short_names(&mut self, index: &mut impl IndexAccess, now: u64) {
+        let long: Vec<Change> = self
+            .sync
+            .take_short_names()
+            .into_iter()
+            .filter_map(|short| {
+                let long = goz_winfs::long_path(&self.path_of(&short))?;
+                let mut path = Vec::new();
+                wtf8::from_utf16(long.strip_prefix(self.root.as_slice())?, &mut path);
+                // The same: it is no short name but looks like one.
+                (path != short).then_some(Change {
+                    action: Action::Added,
+                    path,
+                })
+            })
+            .collect();
+        if !long.is_empty() {
+            index.with(|ix| self.sync.on_changes(ix, &long, now));
+            self.sync.take_short_names();
+        }
+    }
+
+    fn path_of(&self, rel: &[u8]) -> Vec<u16> {
+        let mut path = self.root.clone();
+        path.extend(wtf8::to_utf16(rel));
+        path
+    }
+
+    /// Reads one folder.
+    fn list(&self, rel: &[u8]) -> Listing {
+        match self.try_list(rel) {
+            Ok(entries) => Listing::Entries(entries),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Listing::Gone
+            }
+            Err(e) => {
+                tracing::debug!(volume = %self.state.mount_prefix(), error = %e, "a folder could not be read; trying it again later");
+                Listing::Failed
+            }
+        }
+    }
+
+    fn try_list(&self, rel: &[u8]) -> io::Result<Vec<ListedEntry>> {
+        let mut entries = Vec::new();
+        for (i, entry) in std::fs::read_dir(OsString::from_wide(&self.path_of(rel)))?.enumerate() {
+            // A folder can hold a million files on a slow disk.
+            if i % 1024 == 0 {
+                self.pulse.beat();
+                if self.stopping() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+            let entry = entry?;
+            let units: Vec<u16> = entry.file_name().encode_wide().collect();
+            let mut name = Vec::with_capacity(units.len());
+            wtf8::from_utf16(&units, &mut name);
+            // What the listing said, not another read of the disk.
+            let meta = entry.metadata()?;
+            entries.push(ListedEntry {
+                name_lossy: std::str::from_utf8(&name).is_err(),
+                name,
+                stat: StatInfo {
+                    size: meta.file_size(),
+                    mtime: meta.last_write_time() as i64,
+                    ctime: meta.creation_time() as i64,
+                    atime: meta.last_access_time() as i64,
+                    attributes: meta.file_attributes(),
+                },
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Has every folder read again, into the index as it is.
+    fn read_all(&mut self) {
+        self.reading_all = Some(Instant::now());
+        let now = self.now();
+        self.sync.resync(&self.state.index.read(), now);
+    }
+
+    /// Brings the optional columns in line with the options. One switched off
+    /// is freed at once; one switched on is filled by reading every folder.
+    fn follow_columns(&mut self, want: Columns) {
+        if self.state.index.read().columns() == want {
+            return;
+        }
+        tail::switch_columns(self.state, want);
+        let settled = self.state.index.read().settled_columns();
+        let unfilled = want.minus(settled).with(Column::RecentChange, false);
+        if !unfilled.is_empty() {
+            self.state.column_build.lock().building = unfilled;
+            self.read_all();
+        }
+    }
+
+    fn end_read_all(&mut self) {
+        if let Some(began) = self.reading_all.take() {
+            let mut walk = self.state.walk.lock();
+            walk.scanned_ft = Some(now_filetime());
+            walk.scan_ms = began.elapsed().as_millis() as u64;
+        }
+    }
+
+    fn log_read(&self, what: &str) {
+        let elapsed_ms = self.state.walk.lock().scan_ms;
+        tracing::info!(
+            volume = %self.state.mount_prefix(),
+            filesystem = %self.state.filesystem,
+            entries = self.state.index.read().len(),
+            elapsed_ms,
+            "{what}"
+        );
+    }
+
+    /// The phase the volume is in now.
+    fn phase(&self) -> VolumePhase {
+        phase_of(
+            self.sync.backlog_age(self.now()),
+            self.sync.failed_in_a_row() > 0,
+            self.losses.waiting() || self.reading_all.is_some(),
+        )
+    }
+
+    fn publish_status(&self) {
+        let phase = self.phase();
+        if *self.state.phase.read() != phase {
+            tracing::debug!(volume = %self.state.mount_prefix(), ?phase, "phase changed");
+            *self.state.phase.write() = phase;
+        }
+        let mut walk = self.state.walk.lock();
+        walk.changes_lost = self.losses.count;
+        walk.pending_folders = self.sync.pending_folders() as u64;
+    }
+}
+
+/// The phase of a volume whose oldest unread change is `backlog` ms old.
+/// `rereading`: every folder is to be read again.
+fn phase_of(backlog: Option<u64>, failing: bool, rereading: bool) -> VolumePhase {
+    let behind = backlog.is_some_and(|age| age > CATCH_UP_GRACE);
+    if behind && failing {
+        VolumePhase::Offline
+    } else if behind || rereading {
+        VolumePhase::Rescanning
+    } else {
+        VolumePhase::Live
+    }
+}
+
+/// When every folder is read again after changes were lost.
+///
+/// Changes are lost when something writes heavily, a backup most likely, and
+/// reading every folder meanwhile would fight it for the disk and could lose
+/// more. So it waits for quiet, though not for ever; and each loss soon after
+/// the last read waits longer, so a disk that is always busy is not read
+/// without end. Times are in ms, and starting values, not measured ones.
+#[derive(Default)]
+struct LossPolicy {
+    /// Losses so far.
+    count: u64,
+    /// The first loss not yet made good.
+    since: Option<u64>,
+    last_change: u64,
+    not_before: u64,
+    pause: u64,
+}
+
+impl LossPolicy {
+    const QUIET: u64 = 30_000;
+    const QUIET_AT_MOST: u64 = 10 * 60_000;
+    /// The pause after a read, doubled by each loss that follows within
+    /// [`Self::FORGET`] of it.
+    const PAUSE: u64 = 5 * 60_000;
+    const PAUSE_AT_MOST: u64 = 4 * 3_600_000;
+    const FORGET: u64 = 24 * 3_600_000;
+
+    fn lost(&mut self, now: u64) {
+        self.count += 1;
+        self.since.get_or_insert(now);
+        self.last_change = now;
+    }
+
+    fn changed(&mut self, now: u64) {
+        self.last_change = now;
+    }
+
+    fn waiting(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Whether to read every folder now; says so once per loss.
+    fn take_due(&mut self, now: u64) -> bool {
+        let Some(since) = self.since else {
+            return false;
+        };
+        let quiet = now - self.last_change >= Self::QUIET || now - since >= Self::QUIET_AT_MOST;
+        if !quiet || now < self.not_before {
+            return false;
+        }
+        self.since = None;
+        self.pause = if self.pause == 0 || now - self.not_before >= Self::FORGET {
+            Self::PAUSE
+        } else {
+            (self.pause * 2).min(Self::PAUSE_AT_MOST)
+        };
+        self.not_before = now + self.pause;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU32;
+
+    use goz_core::types::Frn;
+
+    /// A folder that stands in for a volume. NTFS, but what is under test is
+    /// the same: `goz_core::treesync` covers how FAT reports changes.
+    struct Volume {
+        dir: PathBuf,
+        state: Arc<VolumeState>,
+        tail: Option<TailHandle>,
+    }
+
+    impl Volume {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!(
+                "goz-walk-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let dir = std::env::temp_dir().join(name);
+            fs::create_dir_all(dir.join("docs").join("deep")).unwrap();
+            fs::write(dir.join("docs").join("deep").join("inner.txt"), "12345").unwrap();
+            fs::write(dir.join("docs").join("a.txt"), "1").unwrap();
+            let root = format!(r"\\?\{}\", dir.display());
+            let state = VolumeState::found_walked(root, vec![r"X:\".into()], "exFAT".into());
+            Self {
+                dir,
+                state: Arc::new(state),
+                tail: None,
+            }
+        }
+
+        /// Starts a tail that follows the columns `columns` says.
+        fn start(&mut self, columns: impl Fn() -> Columns + Send + 'static) {
+            let state = self.state.clone();
+            let tail = tail::spawn_thread("X:\\".into(), move |stop, pulse| {
+                run(&state, &state.guid, stop, pulse, columns);
+            });
+            self.tail = Some(tail.unwrap());
+        }
+
+        fn phase(&self) -> VolumePhase {
+            self.state.phase.read().clone()
+        }
+
+        fn indexed(&self) -> BTreeMap<String, Option<u64>> {
+            let index = self.state.index.read();
+            index
+                .live_entries()
+                .filter(|&idx| !index.is_synthetic(idx))
+                .map(|idx| {
+                    let mut path = Vec::new();
+                    index.path_of(idx, &mut path);
+                    let e = index.entry(idx);
+                    let size = if e.is_dir() { None } else { e.size() };
+                    (String::from_utf8(path).unwrap(), size)
+                })
+                .collect()
+        }
+
+        fn on_disk(&self) -> BTreeMap<String, Option<u64>> {
+            fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, Option<u64>>) {
+                for e in fs::read_dir(dir).unwrap() {
+                    let e = e.unwrap();
+                    let (path, meta) = (e.path(), e.metadata().unwrap());
+                    let rel = path.strip_prefix(root).unwrap().to_str().unwrap();
+                    out.insert(rel.to_owned(), meta.is_file().then_some(meta.len()));
+                    if meta.is_dir() {
+                        walk(&path, root, out);
+                    }
+                }
+            }
+            let mut out = BTreeMap::new();
+            walk(&self.dir, &self.dir, &mut out);
+            out
+        }
+
+        /// Waits until the volume is live and its index equals the disk.
+        fn settle(&self) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let behind = self.state.walk.lock().pending_folders;
+                let live = self.phase() == VolumePhase::Live && behind == 0;
+                if live && self.indexed() == self.on_disk() {
+                    return;
+                }
+                if Instant::now() > deadline {
+                    assert_eq!(self.indexed(), self.on_disk());
+                    panic!("{:?}, {behind} folders waiting", self.phase());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn id(&self, path: &str) -> Option<Frn> {
+            let index = self.state.index.read();
+            index.live_entries().find_map(|idx| {
+                let mut p = Vec::new();
+                index.path_of(idx, &mut p);
+                (p == path.as_bytes()).then(|| index.entry(idx).frn())
+            })
+        }
+    }
+
+    impl Drop for Volume {
+        fn drop(&mut self) {
+            if let Some(tail) = self.tail.take() {
+                tail.shutdown();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_volume_is_indexed_then_followed() {
+        let mut v = Volume::new();
+        assert_eq!(v.phase(), VolumePhase::Bootstrapping);
+        v.start(|| Columns::NONE);
+        v.settle();
+        assert!(v.state.walk.lock().scanned_ft.is_some());
+        let docs = v.dir.join("docs");
+        let deep = v.id("docs\\deep").unwrap();
+
+        fs::write(docs.join("new.txt"), "123").unwrap();
+        fs::write(docs.join("a.txt"), "longer").unwrap();
+        v.settle();
+        fs::rename(&docs, v.dir.join("papers")).unwrap();
+        v.settle();
+        assert_eq!(v.id("papers\\deep"), Some(deep), "a rename keeps the ids");
+        fs::remove_dir_all(v.dir.join("papers")).unwrap();
+        v.settle();
+        assert!(v.indexed().is_empty());
+    }
+
+    /// A tail started again builds a new index, whose ids are never the old
+    /// ones: a page made before names nothing in it.
+    #[test]
+    fn a_tail_started_again_gives_new_ids() {
+        let mut v = Volume::new();
+        v.start(|| Columns::NONE);
+        v.settle();
+        let before = v.id("docs").unwrap();
+        v.tail.take().unwrap().shutdown();
+        fs::write(v.dir.join("missed.txt"), "x").unwrap();
+        v.start(|| Columns::NONE);
+        v.settle();
+        let after = v.id("docs").unwrap();
+        assert_ne!(before, after);
+        assert_eq!(v.state.index.read().head_of(before), None);
+    }
+
+    #[test]
+    fn a_column_switched_on_is_filled_and_one_switched_off_is_freed() {
+        static ON: AtomicBool = AtomicBool::new(false);
+        let created = || Columns::NONE.with(Column::DateCreated, ON.load(Ordering::Relaxed));
+        let mut v = Volume::new();
+        v.start(created);
+        v.settle();
+        let id = v.id("docs\\a.txt").unwrap();
+        for on in [true, false] {
+            ON.store(on, Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while v.state.index.read().settled_columns() != created() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let index = v.state.index.read();
+            let idx = index.head_of(id).expect("the ids stay");
+            assert_eq!(index.entry(idx).ctime().is_some(), on);
+        }
+    }
+
+    /// A folder that cannot be watched is no volume to serve as complete.
+    #[test]
+    fn a_volume_that_cannot_be_watched_is_offline() {
+        let mut v = Volume::new();
+        fs::remove_dir_all(&v.dir).unwrap();
+        v.start(|| Columns::NONE);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !v.tail.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(v.phase(), VolumePhase::Offline);
+    }
+
+    /// After changes are lost the volume says so until every folder has been
+    /// read again, and is right after that.
+    #[test]
+    fn lost_changes_are_made_good() {
+        let v = Volume::new();
+        let (stop, pulse) = (AtomicBool::new(false), TailPulse::new());
+        let mut tail = WalkTail {
+            state: &v.state,
+            root: v.state.guid.encode_utf16().collect(),
+            stop: &stop,
+            pulse: &pulse,
+            clock: Instant::now(),
+            watch: DirWatch::open(&v.state.guid, 512).unwrap(),
+            sync: TreeSync::new(1, TIMING, 0),
+            losses: LossPolicy::default(),
+            reading_all: None,
+        };
+        assert!(tail.build(Columns::NONE).unwrap());
+        assert_eq!(v.phase(), VolumePhase::Live);
+
+        for i in 0..200 {
+            fs::write(
+                v.dir.join("docs").join(format!("a rather long name {i}")),
+                "x",
+            )
+            .unwrap();
+        }
+        let mut index = tail.state;
+        tail.drain(&mut index, Duration::from_millis(200)).unwrap();
+        assert!(tail.losses.count > 0);
+        assert_eq!(tail.phase(), VolumePhase::Rescanning);
+
+        tail.losses.since = None;
+        tail.read_all();
+        assert_eq!(tail.phase(), VolumePhase::Rescanning);
+        while !tail.sync.is_built() {
+            tail.step(&mut index, 1).unwrap();
+        }
+        tail.end_read_all();
+        assert_eq!(tail.phase(), VolumePhase::Live);
+        assert_eq!(v.indexed(), v.on_disk());
+    }
+
+    /// Another thread keeps changing the tree, reusing a few names, while the
+    /// tail builds and follows it. Once it stops, the index equals the disk.
+    #[test]
+    fn a_volume_changed_all_the_time_ends_up_right() {
+        let mut v = Volume::new();
+        v.start(|| Columns::NONE);
+        let mut seed = 11_u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let names = ["a", "b", "c", "é", "docs"];
+        let started = Instant::now();
+        let mut size = 0;
+        for i in 0.. {
+            if started.elapsed() > Duration::from_secs(3) {
+                break;
+            }
+            let mut path = || {
+                let mut p = v.dir.clone();
+                for _ in 0..=random(3) {
+                    p.push(names[random(names.len())]);
+                }
+                p
+            };
+            let (from, to) = (path(), path());
+            // Most fail, as they should: the tree is what the rest make it.
+            match i % 6 {
+                0 | 1 => drop(fs::create_dir(&from)),
+                2 => {
+                    size += 1;
+                    if !from.is_dir() {
+                        let _ = fs::write(&from, vec![0; size]);
+                    }
+                }
+                3 | 4 => drop(fs::rename(&from, &to)),
+                _ => drop(fs::remove_dir(&from).or_else(|_| fs::remove_file(&from))),
+            }
+        }
+        v.settle();
+    }
+
+    #[test]
+    fn the_phase_says_whether_the_index_is_current() {
+        use VolumePhase::{Live, Offline, Rescanning};
+        let late = Some(CATCH_UP_GRACE + 1);
+        assert_eq!(phase_of(None, false, false), Live);
+        assert_eq!(phase_of(Some(CATCH_UP_GRACE), true, false), Live);
+        assert_eq!(phase_of(late, false, false), Rescanning);
+        assert_eq!(phase_of(late, true, false), Offline);
+        assert_eq!(phase_of(None, false, true), Rescanning);
+        // A folder written to all the time is read before it counts as late.
+        const { assert!(CATCH_UP_GRACE >= 2 * TIMING.max_delay) };
+        // It waits no longer than the supervisor thinks a live tail may.
+        const { assert!(IDLE_POLL.as_millis() < 1000) };
+    }
+
+    #[test]
+    fn a_loss_waits_for_quiet_and_each_more_waits_longer() {
+        const MIN: u64 = 60_000;
+        let mut p = LossPolicy::default();
+        assert!(!p.take_due(MIN), "nothing was lost");
+        p.lost(MIN);
+        p.changed(MIN + 20_000);
+        assert!(!p.take_due(MIN + 40_000), "something still writes");
+        assert!(p.waiting() && p.take_due(MIN + 50_000));
+        assert!(!p.waiting() && !p.take_due(2 * MIN), "once per loss");
+
+        // The next one waits out the pause, and the one after twice that.
+        let first = MIN + 50_000;
+        p.lost(2 * MIN);
+        assert!(!p.take_due(first + LossPolicy::PAUSE - 1));
+        assert!(p.take_due(first + LossPolicy::PAUSE));
+        let second = first + LossPolicy::PAUSE;
+        p.lost(second + 1);
+        assert!(!p.take_due(second + 2 * LossPolicy::PAUSE - 1));
+        assert!(p.take_due(second + 2 * LossPolicy::PAUSE));
+
+        // Never quiet: it is read all the same in the end.
+        let day = 24 * 60 * MIN;
+        let at = 3 * day;
+        p.lost(at);
+        p.changed(at + LossPolicy::QUIET_AT_MOST - 1);
+        assert!(!p.take_due(at + LossPolicy::QUIET_AT_MOST - 1));
+        assert!(p.take_due(at + LossPolicy::QUIET_AT_MOST));
+        assert_eq!(p.pause, LossPolicy::PAUSE, "a day without a loss forgives");
+    }
+}
