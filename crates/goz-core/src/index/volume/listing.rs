@@ -30,6 +30,14 @@ impl VolumeIndex {
         self.folder(frn).is_some()
     }
 
+    /// Every folder, the root first and each before the ones in it.
+    pub fn folders(&self) -> impl Iterator<Item = Frn> + '_ {
+        core::iter::once(self.root)
+            .chain(self.subtree_entries(self.root))
+            .filter(|&idx| self.entries.flags(idx).contains(EntryFlags::DIR))
+            .map(|idx| self.entries.frn(idx))
+    }
+
     /// The id of the folder `frn` is in, `None` for the root.
     pub fn parent_frn(&self, frn: Frn) -> Option<Frn> {
         let idx = self.head_of(frn).filter(|&idx| idx != self.root)?;

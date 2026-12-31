@@ -511,6 +511,25 @@ fn a_short_name_the_index_does_not_know_is_reported() {
 }
 
 #[test]
+fn lost_changes_are_found_by_reading_every_folder() {
+    for style in STYLES {
+        let (mut r, [docs, deep, inner, _, other]) = Run::sample(style);
+        let kept = r.id("docs\\deep");
+        r.fs.write(inner);
+        r.fs.create(deep, "new.txt", false);
+        r.fs.delete(other);
+        r.fs.create(docs, "folder", true);
+        r.fs.events.clear();
+        r.sync.resync(&r.index, r.now);
+        assert!(!r.sync.is_built());
+        r.settle();
+        r.check();
+        assert_eq!(r.id("docs\\deep"), kept, "what is still there kept its id");
+        assert_eq!(r.fs.lists, 4, "each folder once");
+    }
+}
+
+#[test]
 fn accents_tell_folders_apart_and_case_does_not() {
     let mut r = Run::new(Style::Fat);
     let plain = r.fs.create(0, "cafe", true).unwrap();
@@ -613,8 +632,12 @@ proptest! {
     fn the_index_converges(
         before in ops(25),
         // Each turn: changes before it, before the read, before its use, the
-        // size of a buffer and the time that passes.
-        turns in prop::collection::vec((ops(3), ops(3), ops(3), 1usize..4, 0u64..60), 0..30),
+        // size of a buffer, the time that passes, and whether the changes
+        // before it are lost.
+        turns in prop::collection::vec(
+            (ops(3), ops(3), ops(3), 1usize..4, 0u64..60, prop::bool::weighted(0.1)),
+            0..30,
+        ),
         pairs in any::<bool>(),
         folder_sizes in any::<bool>(),
     ) {
@@ -625,9 +648,13 @@ proptest! {
         for op in &before {
             run_op(&mut r.fs, op);
         }
-        for (first, reading, using, batch, pass) in &turns {
+        for (first, reading, using, batch, pass, lost) in &turns {
             for op in first {
                 run_op(&mut r.fs, op);
+            }
+            if *lost {
+                r.fs.events.clear();
+                r.sync.resync(&r.index, r.now);
             }
             r.turn(*batch, |fs, at| {
                 for op in if at == 0 { reading } else { using } {

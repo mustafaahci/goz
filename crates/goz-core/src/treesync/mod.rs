@@ -25,8 +25,8 @@
 //!
 //! The watch must be open before the root is first read. Then a change to a
 //! folder after its last listing always marks it again, so when no folder is
-//! waiting the index equals the volume. A lost notification breaks that, and
-//! the caller starts over with a new `TreeSync` and an empty index.
+//! waiting the index equals the volume. A lost notification breaks that until
+//! every folder has been read again, which [`TreeSync::resync`] sets off.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -139,6 +139,19 @@ impl TreeSync {
             failed_in_a_row: 0,
             short_names: Vec::new(),
         }
+    }
+
+    /// Has every folder read again: after changes were lost, when any folder
+    /// may differ, or to fill a column just switched on. The index stays in
+    /// use and is right again once nothing waits. A listing under way is
+    /// given up.
+    pub fn resync(&mut self, index: &VolumeIndex, now: u64) {
+        self.waiting = Waiting::default();
+        self.reading = None;
+        self.renamed_old = None;
+        // From the root down, as the first build reads them.
+        self.fresh = index.folders().map(|f| (f, now)).collect();
+        self.fresh.reverse();
     }
 
     /// Takes one buffer of changes, in order.
@@ -297,8 +310,9 @@ impl TreeSync {
     /// Takes the changed paths that go through what looks like a short (8.3)
     /// name the index does not know. Windows does not promise a long name in
     /// a notification, and the folder meant cannot be told from here: the
-    /// caller must expand the path and report it as a change again, or start
-    /// over.
+    /// caller expands the path and, if that gives another one, reports it as
+    /// a change again. A path that is no longer there needs nothing: what
+    /// removed or renamed it is reported too.
     pub fn take_short_names(&mut self) -> Vec<Vec<u8>> {
         core::mem::take(&mut self.short_names)
     }
