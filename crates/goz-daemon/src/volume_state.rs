@@ -64,6 +64,10 @@ pub(crate) struct VolumeState {
     pub walks: AtomicU16,
     /// What a walked volume's tail says of itself, for `--status`.
     pub walk: Mutex<WalkInfo>,
+    /// Where the next tail of a walked volume goes on with the ids of the
+    /// index it finds; 0 when that index is not to be used. A tail that
+    /// panicked may have left a change half made.
+    pub walk_next_id: AtomicU64,
     pub index: RwLock<VolumeIndex>,
     pub phase: RwLock<VolumePhase>,
     /// Whether the index's last build left sizes and dates unread (the
@@ -125,6 +129,7 @@ impl VolumeState {
             filesystem: "NTFS".into(),
             walks: AtomicU16::new(0),
             walk: Mutex::new(WalkInfo::default()),
+            walk_next_id: AtomicU64::new(0),
             index: RwLock::new(VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse())),
             phase: RwLock::new(VolumePhase::Bootstrapping),
             metadata_pending: RwLock::new(false),

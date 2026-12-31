@@ -196,30 +196,27 @@ struct VolumeChanges<'a> {
 }
 
 /// Compares `listed`, the machine's volumes now, with the GUIDs of the
-/// `indexed` ones. `fat`: exFAT and FAT32 volumes are wanted.
+/// `indexed` ones and the filesystem each was found with. `fat`: exFAT and
+/// FAT32 volumes are wanted.
 ///
-/// Only a volume missing from the listing is gone, or a walked one once those
-/// are not wanted or it was formatted as something else. Any other that now
-/// classifies differently stays indexed: a filesystem query that fails once
-/// (a waking disk) gives no name, and dropping the volume for it would cost a
-/// full rebuild on the next scan. A listed volume goz does not index
+/// A volume is gone when it is missing from the listing, when it was formatted
+/// with another filesystem (which keeps its GUID; the next scan finds it as
+/// what it is now), or when it is a walked one and those are not wanted. One
+/// without a name for its filesystem stays: that is a query that failed once
+/// (a waking disk), and dropping the volume for it would cost a full rebuild.
+/// A listed volume goz does not index
 /// yet is asked again every scan, so a disk that was not ready, or a BitLocker
 /// volume unlocked later, is found once its filesystem can be read.
 fn diff_volumes<'a>(
-    indexed: &[(&'a str, VolumeKind)],
+    indexed: &[(&'a str, &str)],
     listed: &'a [VolumeInfo],
     fat: bool,
 ) -> VolumeChanges<'a> {
-    let kept = |guid: &str, kind| {
-        let Some(vol) = listed.iter().find(|v| v.guid_path == guid) else {
-            return false;
-        };
-        match kind {
-            VolumeKind::Ntfs => true,
-            VolumeKind::Walked => {
-                fat && (vol.filesystem.is_empty() || bootstrap::is_fat(&vol.filesystem))
-            }
-        }
+    let kept = |guid: &str, filesystem: &str| {
+        listed
+            .iter()
+            .any(|v| v.guid_path == guid && (v.filesystem.is_empty() || v.filesystem == filesystem))
+            && (fat || !bootstrap::is_fat(filesystem))
     };
     VolumeChanges {
         found: listed
@@ -229,7 +226,7 @@ fn diff_volumes<'a>(
             .collect(),
         gone: indexed
             .iter()
-            .filter(|&&(guid, kind)| !kept(guid, kind))
+            .filter(|&&(guid, filesystem)| !kept(guid, filesystem))
             .map(|&(guid, _)| guid)
             .collect(),
     }
@@ -555,7 +552,10 @@ impl Fleet {
     fn reconcile(&mut self, listed: &[VolumeInfo], taken: Instant) {
         self.removed.retain(|(_, at)| *at > taken);
         let current = self.volumes.current();
-        let indexed: Vec<_> = current.iter().map(|v| (v.guid.as_str(), v.kind)).collect();
+        let indexed: Vec<_> = current
+            .iter()
+            .map(|v| (v.guid.as_str(), v.filesystem.as_str()))
+            .collect();
         let changes = diff_volumes(&indexed, listed, (self.fat)());
         // Once shutdown has begun, stop_all stops every tail, so a volume left
         // waits for it, and a volume found now would only be stopped.
@@ -1449,7 +1449,7 @@ mod tests {
     }
 
     /// A volume that left the listing is gone and a fixed NTFS one that is
-    /// new is found. An indexed volume that now reads as not NTFS (its
+    /// new is found. An indexed volume whose filesystem has no name (its
     /// filesystem query failed once, as on a waking disk) stays and is not
     /// found again, or every misread would cost a full rebuild; a removable
     /// stick is never found.
@@ -1461,7 +1461,7 @@ mod tests {
             listed(STICK, false, true),
             listed(PLUGGED, true, true),
         ];
-        let ntfs = |guids: [&'static str; 3]| guids.map(|g| (g, VolumeKind::Ntfs));
+        let ntfs = |guids: [&'static str; 3]| guids.map(|g| (g, "NTFS"));
         let was = ntfs([C, D, UNPLUGGED]);
         let changes = diff_volumes(&was, &now, false);
         let found: Vec<&str> = changes
@@ -1518,11 +1518,24 @@ mod tests {
         fleet.reconcile(&misread, Instant::now());
         assert_eq!(indexed(&volumes), [C, D, PLUGGED]);
 
-        // Formatted as NTFS, it is let go of and found again as that.
-        let formatted = [now[0].clone(), now[1].clone(), listed(PLUGGED, true, true)];
-        let is = [(C, VolumeKind::Ntfs), (PLUGGED, VolumeKind::Walked)];
-        let changes = diff_volumes(&is, &formatted, true);
-        assert_eq!(changes.gone, [PLUGGED]);
+        // Formatted with another filesystem, either way round, a volume is let
+        // go of, and the next scan finds it as what it is now.
+        let formatted = [
+            volume(C, "exFAT", true, r"C:\"),
+            volume(D, "NTFS", true, r"D:\"),
+            volume(PLUGGED, "exFAT", true, r"E:\"),
+        ];
+        fleet.reconcile(&formatted, Instant::now());
+        assert!(indexed(&volumes).is_empty());
+        fleet.reconcile(&formatted, Instant::now());
+        let kinds: Vec<_> = volumes.current().iter().map(|v| v.kind).collect();
+        assert_eq!(
+            kinds,
+            [VolumeKind::Walked, VolumeKind::Ntfs, VolumeKind::Walked]
+        );
+        fleet.reconcile(&now, Instant::now());
+        fleet.reconcile(&now, Instant::now());
+        assert_eq!(indexed(&volumes), [C, D, PLUGGED]);
 
         fleet.fat = || false;
         fleet.reconcile(&now, Instant::now());

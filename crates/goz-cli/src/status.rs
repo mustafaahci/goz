@@ -57,6 +57,13 @@ fn volume(out: &mut String, v: &VolumeStatus) {
                 w.pending_folders
             );
         }
+        if w.unread_folders > 0 {
+            let _ = writeln!(
+                out,
+                "           {} folder(s) could not be read; trying them again",
+                w.unread_folders
+            );
+        }
         if w.changes_lost > 0 {
             let _ = writeln!(
                 out,
@@ -228,8 +235,10 @@ mod tests {
             "{quiet}"
         );
         (walk.pending_folders, walk.changes_lost) = (3, 2);
+        walk.unread_folders = 1;
         let busy = walked(walk);
         assert!(busy.contains("3 folder(s) waiting"), "{busy}");
+        assert!(busy.contains("1 folder(s) could not be read"), "{busy}");
         assert!(busy.contains("changes lost 2 time(s)"), "{busy}");
     }
 

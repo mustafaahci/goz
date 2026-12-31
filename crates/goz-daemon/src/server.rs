@@ -1798,6 +1798,7 @@ mod tests {
             filesystem: "NTFS".to_string(),
             walks: Default::default(),
             walk: Default::default(),
+            walk_next_id: std::sync::atomic::AtomicU64::new(0),
             index: RwLock::new(index),
             phase: RwLock::new(phase),
             metadata_pending: RwLock::new(false),

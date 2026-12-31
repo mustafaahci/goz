@@ -565,6 +565,10 @@ pub struct WalkInfo {
     pub scan_ms: u64,
     /// Folders waiting to be read.
     pub pending_folders: u64,
+    /// Those of them that could not be read when last tried: the index lacks
+    /// what is new in them.
+    #[serde(default)]
+    pub unread_folders: u64,
     /// How often changes came faster than Windows keeps them. Each time every
     /// folder is read again, and the volume is not live until then.
     pub changes_lost: u64,
@@ -933,6 +937,7 @@ mod tests {
                     scanned_ft: Some(i as i64),
                     scan_ms: 3,
                     pending_folders: 4,
+                    unread_folders: 2,
                     changes_lost: 5,
                 }),
             })
