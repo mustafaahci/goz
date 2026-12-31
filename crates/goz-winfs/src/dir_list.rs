@@ -116,8 +116,9 @@ impl DirList {
         if list.broke.is_null() || list.read.is_null() {
             return Err(last_error("CreateEventW (list)"));
         }
-        // Between the open and the oplock a rename is still refused, and no
-        // flag makes the two one step for a folder: nothing else goes there.
+        // Between the open and the oplock a rename is still refused. That is
+        // a few microseconds, and `FILE_FLAG_OPEN_REQUIRING_OPLOCK` does not
+        // change it on exFAT or FAT32: nothing else goes there.
         // SAFETY: `wide` is a NUL-terminated path; no security attributes and
         // no template handle are supplied.
         list.dir = unsafe {
@@ -286,9 +287,9 @@ impl DirList {
 impl DirList {
     /// Closes the folder; `true` when somebody waited for that.
     ///
-    /// The rename of a folder looks again once the handle it waited for is
-    /// closed, and is refused if another below it is open by then, with or
-    /// without an oplock. So let it through before opening the next folder.
+    /// A rename that waited looks again once this handle is closed. FAT
+    /// refuses it if as many are open below the folder as before, so let it
+    /// through before opening the next.
     pub fn close(mut self) -> bool {
         self.shut()
     }

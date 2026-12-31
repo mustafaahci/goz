@@ -78,10 +78,12 @@ const DRAIN_EVERY: Duration = Duration::from_millis(100);
 /// spins up needs some of it.
 const READ_LIMIT: Duration = Duration::from_secs(30);
 
-/// How often in a row a listing is dropped for whoever waits for the folder.
-/// The next one is not, or a program that renames without end could keep a
-/// volume from ever being read.
+/// A listing is dropped for whoever waits for the folder, but not without end,
+/// or a program that keeps renaming could keep a volume from ever being read:
+/// after this many in a row, over this long, the next one is not. A few come
+/// at once when a tool renames in a loop, and one alone can take long.
 const GIVE_WAY_AT_MOST: u32 = 5;
+const GIVE_WAY_FOR: Duration = Duration::from_secs(10);
 
 /// How long the second half of a rename may take to follow the first.
 const NEW_NAME_WAIT: Duration = Duration::from_millis(100);
@@ -142,7 +144,7 @@ fn run(
         losses: LossPolicy::default(),
         reading_all: None,
         asked_mounted: None,
-        gave_way: 0,
+        gave_way: None,
         waited_for: false,
     };
     // Set again by a tail that ends; one that panics never gets there.
@@ -197,8 +199,9 @@ struct WalkTail<'a> {
     reading_all: Option<Instant>,
     /// When the volume was last asked whether it is still mounted.
     asked_mounted: Option<Instant>,
-    /// How many listings in a row were dropped for somebody waiting.
-    gave_way: u32,
+    /// How many listings in a row were dropped for somebody waiting, and when
+    /// the first was.
+    gave_way: Option<(u32, Instant)>,
     /// Somebody waited for the last folder to be closed, and has not been seen
     /// to go on.
     waited_for: bool,
@@ -357,8 +360,8 @@ impl WalkTail<'_> {
         Ok(())
     }
 
-    /// Waits for the rename the last folder was closed for: with another folder
-    /// open by the time it goes on, it would be refused.
+    /// Waits for the rename the last folder was closed for. The next folder
+    /// could be in its way again, and may not be found by its old path.
     fn let_through(&mut self, index: &mut impl IndexAccess) -> Result<()> {
         let end = Instant::now() + NEW_NAME_WAIT;
         while self.waited_for && !self.stopping() {
@@ -447,7 +450,10 @@ impl WalkTail<'_> {
     fn list(&mut self, index: &mut impl IndexAccess, rel: &[u8]) -> Result<Option<Listing>> {
         let path = self.path_of(rel);
         let mut read = None;
-        if self.gave_way < GIVE_WAY_AT_MOST {
+        let enough = self.gave_way.is_some_and(|(times, since)| {
+            times >= GIVE_WAY_AT_MOST && since.elapsed() >= GIVE_WAY_FOR
+        });
+        if !enough {
             read = self.list_giving_way(index, &path)?;
         }
         let read = match read {
@@ -506,11 +512,12 @@ impl WalkTail<'_> {
                     got = Instant::now();
                 }
                 Ok(ListRead::End) => {
-                    self.gave_way = 0;
+                    self.gave_way = None;
                     return Ok(Some(FolderRead::All(entries)));
                 }
                 Ok(ListRead::Wanted) => {
-                    self.gave_way += 1;
+                    let (times, since) = self.gave_way.unwrap_or((0, Instant::now()));
+                    self.gave_way = Some((times + 1, since));
                     return Ok(Some(FolderRead::GivenUp));
                 }
                 Ok(ListRead::Idle) if got.elapsed() < READ_LIMIT => {}
@@ -527,7 +534,7 @@ impl WalkTail<'_> {
 
     /// Lists a folder as any program does, which blocks renames above it.
     fn list_plainly(&mut self, index: &mut impl IndexAccess, path: &[u16]) -> Result<FolderRead> {
-        self.gave_way = 0;
+        self.gave_way = None;
         let folder = match std::fs::read_dir(OsString::from_wide(path)) {
             Ok(folder) => folder,
             Err(e) => return Ok(FolderRead::Failed(e)),
@@ -917,7 +924,7 @@ mod tests {
             losses: LossPolicy::default(),
             reading_all: None,
             asked_mounted: None,
-            gave_way: 0,
+            gave_way: None,
             waited_for: false,
         }
     }
@@ -1086,11 +1093,16 @@ mod tests {
         let mut tail = tail_of(&v, &stop, &pulse, WATCH_BUFFER);
         assert!(tail.build(Columns::NONE).unwrap());
         let docs = v.id("docs").unwrap();
+        // What made the folder may still be reported, and would end the wait.
+        let mut index = tail.state;
+        while tail
+            .take_changes(&mut index, Duration::from_millis(300))
+            .unwrap()
+        {}
         let half = |action, path: &str| Change {
             action,
             path: path.into(),
         };
-        let mut index = tail.state;
         let now = tail.now();
         index.with(|ix| {
             tail.sync
@@ -1136,6 +1148,10 @@ mod tests {
             };
             assert_eq!(format!("{guarded:?}"), format!("{plain:?}"));
         }
+        // Listed though somebody waits, once that has gone on for too long.
+        tail.gave_way = Some((GIVE_WAY_AT_MOST, Instant::now() - GIVE_WAY_FOR));
+        assert!(tail.list(&mut index, b"docs").unwrap().is_some());
+        assert_eq!(tail.gave_way, None);
         for gone in ["none", "docs\\a.txt"] {
             let listing = tail.list(&mut index, gone.as_bytes()).unwrap();
             assert!(matches!(listing, Some(Listing::Gone)), "{gone}");
