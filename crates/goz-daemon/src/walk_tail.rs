@@ -12,6 +12,11 @@
 //! every folder is read again into the same index. How soon is
 //! [`LossPolicy`]'s to say.
 //!
+//! Windows refuses to rename a folder while one below it is open, and a rename
+//! must not fail because of an indexer. So a folder is listed through
+//! [`DirList`], which makes the rename wait and says so; the listing is then
+//! dropped, and made again after the rename.
+//!
 //! No index lock is held across disk I/O: a listing runs with none and is
 //! applied under a short write lock.
 //!
@@ -27,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use goz_core::dir_list;
 use goz_core::index::{
     Column, Columns, FrnMap, ListedEntry, ListingOutcome, StatInfo, VolumeIndex, WALK_ROOT_FRN,
 };
@@ -34,7 +40,7 @@ use goz_core::notify::{self, Action, Change};
 use goz_core::treesync::{Listing, Timing, TreeSync};
 use goz_core::types::VolumePhase;
 use goz_core::wtf8;
-use goz_winfs::{DirWatch, WatchRead};
+use goz_winfs::{DirList, DirWatch, ListRead, WatchRead};
 
 use crate::local_clock::now_filetime;
 use crate::pulse::TailPulse;
@@ -67,6 +73,15 @@ const CATCH_UP_GRACE: u64 = 5_000;
 /// often a long listing is left to take in changes.
 const MOUNTED_EVERY: Duration = Duration::from_secs(5);
 const DRAIN_EVERY: Duration = Duration::from_millis(100);
+
+/// How long the disk may take for the next names of a folder. A disk that
+/// spins up needs some of it.
+const READ_LIMIT: Duration = Duration::from_secs(30);
+
+/// How often in a row a listing is dropped for whoever waits for the folder.
+/// The next one is not, or a program that renames without end could keep a
+/// volume from ever being read.
+const GIVE_WAY_AT_MOST: u32 = 5;
 
 /// How long the second half of a rename may take to follow the first.
 const NEW_NAME_WAIT: Duration = Duration::from_millis(100);
@@ -127,6 +142,7 @@ fn run(
         losses: LossPolicy::default(),
         reading_all: None,
         asked_mounted: None,
+        gave_way: 0,
     };
     // Set again by a tail that ends; one that panics never gets there.
     let next_id = state.walk_next_id.swap(0, Ordering::AcqRel);
@@ -180,6 +196,16 @@ struct WalkTail<'a> {
     reading_all: Option<Instant>,
     /// When the volume was last asked whether it is still mounted.
     asked_mounted: Option<Instant>,
+    /// How many listings in a row were dropped for somebody waiting.
+    gave_way: u32,
+}
+
+/// How reading a folder ended.
+enum FolderRead {
+    All(Vec<ListedEntry>),
+    Failed(io::Error),
+    /// Dropped before the end, which says nothing about the folder.
+    GivenUp,
 }
 
 impl WalkTail<'_> {
@@ -297,12 +323,19 @@ impl WalkTail<'_> {
         };
         let losses = self.losses.count;
         let listing = self.list(index, &job.path)?;
-        self.drain(index, Duration::ZERO)?;
+        // Whoever the folder was closed for is about to rename: opened again
+        // before that is done, it would be in the way once more.
+        let wait = match listing {
+            Some(_) => Duration::ZERO,
+            None => NEW_NAME_WAIT,
+        };
+        self.drain(index, wait)?;
         // With changes lost, the folder's path may name another by now: the
         // job is left, and the folder waits again.
-        if self.losses.count != losses || self.stopping() {
+        let same = self.losses.count == losses && !self.stopping();
+        let Some(listing) = listing.filter(|_| same) else {
             return Ok(Some(ListingOutcome::default()));
-        }
+        };
         let now = self.now();
         Ok(Some(
             index.with(|ix| self.sync.apply(ix, listing, now_ft, now)),
@@ -392,11 +425,22 @@ impl WalkTail<'_> {
         join(&self.root, rel)
     }
 
-    /// Reads one folder. An error is the watch's.
-    fn list(&mut self, index: &mut impl IndexAccess, rel: &[u8]) -> Result<Listing> {
-        Ok(match self.try_list(index, rel)? {
-            Ok(entries) => Listing::Entries(entries),
-            Err(e)
+    /// Reads one folder; `None` when that was given up. An error is the
+    /// watch's.
+    fn list(&mut self, index: &mut impl IndexAccess, rel: &[u8]) -> Result<Option<Listing>> {
+        let path = self.path_of(rel);
+        let mut read = None;
+        if self.gave_way < GIVE_WAY_AT_MOST {
+            read = self.list_giving_way(index, &path)?;
+        }
+        let read = match read {
+            Some(read) => read,
+            None => self.list_plainly(index, &path)?,
+        };
+        Ok(Some(match read {
+            FolderRead::GivenUp => return Ok(None),
+            FolderRead::All(entries) => Listing::Entries(entries),
+            FolderRead::Failed(e)
                 if matches!(
                     e.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -404,46 +448,99 @@ impl WalkTail<'_> {
             {
                 Listing::Gone
             }
-            Err(e) => {
+            FolderRead::Failed(e) => {
                 tracing::debug!(volume = %self.state.mount_prefix(), error = %e, "a folder could not be read; trying it again later");
                 Listing::Failed
             }
-        })
+        }))
     }
 
-    /// The outer error is the watch's, the inner one the folder's.
-    fn try_list(
+    /// Lists a folder until somebody waits for it to be closed. `None` when it
+    /// cannot be listed this way; the plain listing then says what is wrong
+    /// with it, if anything is.
+    fn list_giving_way(
         &mut self,
         index: &mut impl IndexAccess,
-        rel: &[u8],
-    ) -> Result<io::Result<Vec<ListedEntry>>> {
-        let mut entries = Vec::new();
-        let folder = match std::fs::read_dir(OsString::from_wide(&self.path_of(rel))) {
-            Ok(folder) => folder,
-            Err(e) => return Ok(Err(e)),
+        path: &[u16],
+    ) -> Result<Option<FolderRead>> {
+        let Ok(mut folder) = DirList::open(path) else {
+            return Ok(None);
         };
+        let mut entries = Vec::new();
+        let losses = self.losses.count;
+        let (mut drained, mut got) = (Instant::now(), Instant::now());
+        loop {
+            match folder.next(DRAIN_EVERY) {
+                Ok(ListRead::Entries(buf)) => {
+                    if let Err(e) = dir_list::parse(buf, &mut entries) {
+                        tracing::debug!(volume = %self.state.mount_prefix(), error = %e, "a folder's names could not be parsed");
+                        return Ok(None);
+                    }
+                    got = Instant::now();
+                }
+                Ok(ListRead::End) => {
+                    self.gave_way = 0;
+                    return Ok(Some(FolderRead::All(entries)));
+                }
+                Ok(ListRead::Wanted) => {
+                    self.gave_way += 1;
+                    return Ok(Some(FolderRead::GivenUp));
+                }
+                Ok(ListRead::Idle) if got.elapsed() < READ_LIMIT => {}
+                Ok(ListRead::Idle) => {
+                    return Ok(Some(FolderRead::Failed(io::ErrorKind::TimedOut.into())));
+                }
+                Err(_) => return Ok(None),
+            }
+            if !self.keep_up(index, &mut drained, losses)? {
+                return Ok(Some(FolderRead::GivenUp));
+            }
+        }
+    }
+
+    /// Lists a folder as any program does, which blocks renames above it.
+    fn list_plainly(&mut self, index: &mut impl IndexAccess, path: &[u16]) -> Result<FolderRead> {
+        self.gave_way = 0;
+        let folder = match std::fs::read_dir(OsString::from_wide(path)) {
+            Ok(folder) => folder,
+            Err(e) => return Ok(FolderRead::Failed(e)),
+        };
+        let mut entries = Vec::new();
         let losses = self.losses.count;
         let mut drained = Instant::now();
         for entry in folder {
-            // A folder can hold a million files on a slow disk. Changes go on
-            // meanwhile: unread, they would overflow the watch, and one folder
-            // could keep the volume from ever being read to the end.
-            if entries.len() % 64 == 0 && drained.elapsed() >= DRAIN_EVERY {
-                self.pulse.beat();
-                self.check_mounted()?;
-                self.drain_while_listing(index)?;
-                if self.stopping() || self.losses.count != losses {
-                    return Ok(Err(io::ErrorKind::Interrupted.into()));
-                }
-                self.publish_status();
-                drained = Instant::now();
+            if entries.len() % 64 == 0 && !self.keep_up(index, &mut drained, losses)? {
+                return Ok(FolderRead::GivenUp);
             }
             match entry.and_then(|e| listed(&e)) {
                 Ok(e) => entries.push(e),
-                Err(e) => return Ok(Err(e)),
+                Err(e) => return Ok(FolderRead::Failed(e)),
             }
         }
-        Ok(Ok(entries))
+        Ok(FolderRead::All(entries))
+    }
+
+    /// Takes in changes during a listing every [`DRAIN_EVERY`]; `false` when
+    /// the listing has become pointless.
+    ///
+    /// A folder can hold a million files on a slow disk. Changes go on
+    /// meanwhile: unread, they would overflow the watch, and one folder could
+    /// keep the volume from ever being read to the end.
+    fn keep_up(
+        &mut self,
+        index: &mut impl IndexAccess,
+        drained: &mut Instant,
+        losses: u64,
+    ) -> Result<bool> {
+        if drained.elapsed() < DRAIN_EVERY {
+            return Ok(true);
+        }
+        self.pulse.beat();
+        self.check_mounted()?;
+        self.drain_while_listing(index)?;
+        self.publish_status();
+        *drained = Instant::now();
+        Ok(!self.stopping() && self.losses.count == losses)
     }
 
     /// Has every folder read again, into the index as it is.
@@ -793,6 +890,7 @@ mod tests {
             losses: LossPolicy::default(),
             reading_all: None,
             asked_mounted: None,
+            gave_way: 0,
         }
     }
 
@@ -981,6 +1079,80 @@ mod tests {
                 .on_changes(ix, &[half(Action::RenamedNew, "papers")], now);
         });
         assert_eq!(v.id("papers"), Some(docs));
+    }
+
+    /// Both ways to list a folder tell the same of it.
+    #[test]
+    fn a_folder_reads_the_same_either_way() {
+        let v = Volume::new();
+        let docs = v.dir.join("docs");
+        for i in 0..1500 {
+            fs::write(docs.join(format!("a rather long name ığüş {i}")), "x").unwrap();
+        }
+        fs::write(docs.join("big"), vec![0; 70_000]).unwrap();
+        let odd = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        fs::write(docs.join(odd), "x").unwrap();
+        let mut hidden = fs::OpenOptions::new();
+        hidden.write(true).create(true).attributes(2);
+        hidden.open(docs.join("hidden")).unwrap();
+
+        let (stop, pulse) = (AtomicBool::new(false), TailPulse::new());
+        let mut tail = tail_of(&v, &stop, &pulse, WATCH_BUFFER);
+        let mut index = tail.state;
+        for folder in ["docs", "docs\\deep", ""] {
+            let path = tail.path_of(folder.as_bytes());
+            let guarded = tail.list_giving_way(&mut index, &path).unwrap();
+            let plain = tail.list_plainly(&mut index, &path).unwrap();
+            let (Some(FolderRead::All(guarded)), FolderRead::All(plain)) = (guarded, plain) else {
+                panic!("{folder} was not read");
+            };
+            assert_eq!(format!("{guarded:?}"), format!("{plain:?}"));
+        }
+        for gone in ["none", "docs\\a.txt"] {
+            let listing = tail.list(&mut index, gone.as_bytes()).unwrap();
+            assert!(matches!(listing, Some(Listing::Gone)), "{gone}");
+        }
+    }
+
+    /// A folder is renamed again and again while the one below it is being
+    /// read all the time: no rename is refused, and every reading ends.
+    #[test]
+    fn a_rename_is_not_refused_while_a_folder_below_is_read() {
+        let v = Volume::new();
+        let (docs, papers) = (v.dir.join("docs"), v.dir.join("papers"));
+        for i in 0..3000 {
+            let name = format!("a rather long name {i}");
+            fs::write(docs.join("deep").join(name), "").unwrap();
+        }
+        let (stop, pulse) = (AtomicBool::new(false), TailPulse::new());
+        let mut tail = tail_of(&v, &stop, &pulse, WATCH_BUFFER);
+        assert!(tail.build(Columns::NONE).unwrap());
+        let mut index = tail.state;
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let renames = scope.spawn(|| {
+                for _ in 0..100 {
+                    for (from, to) in [(&docs, &papers), (&papers, &docs)] {
+                        std::thread::sleep(Duration::from_millis(5));
+                        if let Err(e) = fs::rename(from, to) {
+                            done.store(true, Ordering::Relaxed);
+                            panic!("{e}");
+                        }
+                    }
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+            while !done.load(Ordering::Relaxed) {
+                tail.read_all();
+                while !tail.sync.is_built() {
+                    tail.step(&mut index, 1).unwrap();
+                }
+            }
+            renames.join().unwrap();
+        });
+        tail.read_all();
+        while tail.step(&mut index, 1).unwrap().is_some() {}
+        assert_eq!(v.indexed(), v.on_disk());
     }
 
     /// Another thread keeps changing the tree, reusing a few names, while the
