@@ -8,16 +8,19 @@
 use core::ffi::c_void;
 use core::mem::{size_of, zeroed};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, OPEN_EXISTING, OpenFileById,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileAttributesExW, GetFileExInfoStandard,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetLongPathNameW, OPEN_EXISTING,
+    OpenFileById, WIN32_FILE_ATTRIBUTE_DATA,
 };
 
 use crate::error::{WinError, last_error};
-use crate::util::to_wide_nul;
+use crate::util::{path_nul, to_wide_nul};
 use crate::volume::VolumeHandle;
 
 /// `FILE_ATTRIBUTE_DIRECTORY`, defined locally per this crate's convention.
@@ -71,8 +74,8 @@ unsafe fn open_by_id(hint: HANDLE, frn: u64) -> Option<HANDLE> {
     (handle != INVALID_HANDLE_VALUE && !handle.is_null()).then_some(handle)
 }
 
-fn packed(high: u32, low: u32) -> i64 {
-    ((high as i64) << 32) | low as i64
+fn ft(t: FILETIME) -> i64 {
+    (i64::from(t.dwHighDateTime) << 32) | i64::from(t.dwLowDateTime)
 }
 
 /// Opens the file identified by `frn` on `volume` and reads its size, dates
@@ -101,8 +104,6 @@ pub fn stat_file(volume: &VolumeHandle, frn: u64) -> Result<Option<FileStat>, Wi
     };
 
     let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
-    let ft =
-        |t: windows_sys::Win32::Foundation::FILETIME| packed(t.dwHighDateTime, t.dwLowDateTime);
     Ok(Some(FileStat {
         size,
         mtime_ft: ft(info.ftLastWriteTime),
@@ -201,9 +202,59 @@ pub fn basic_info(hint: &VolumeHint, frn: u64) -> Option<FileBasic> {
     })
 }
 
+/// Reads the basic information of the file or folder at `path`, for a volume
+/// whose files cannot be opened by ID; `None` when there is nothing there or
+/// it cannot be read. A reparse point is not followed.
+pub fn basic_info_by_path(path: &[u16]) -> Option<FileBasic> {
+    let wide = path_nul(path)?;
+    // SAFETY: `wide` is NUL-terminated, and `info` is a plain out struct of
+    // the kind the level asks for.
+    let info = unsafe {
+        let mut info: WIN32_FILE_ATTRIBUTE_DATA = zeroed();
+        let ok = GetFileAttributesExW(
+            wide.as_ptr(),
+            GetFileExInfoStandard,
+            core::ptr::from_mut(&mut info).cast::<c_void>(),
+        );
+        if ok == 0 {
+            return None;
+        }
+        info
+    };
+    Some(FileBasic {
+        ctime_ft: ft(info.ftCreationTime),
+        atime_ft: ft(info.ftLastAccessTime),
+        mtime_ft: ft(info.ftLastWriteTime),
+        attributes: info.dwFileAttributes,
+    })
+}
+
+/// `path` with every short (8.3) name in it replaced by the long one; `None`
+/// when it does not exist.
+pub fn long_path(path: &[u16]) -> Option<Vec<u16>> {
+    let wide = path_nul(path)?;
+    let mut out = vec![0u16; wide.len() + 256];
+    loop {
+        // SAFETY: `wide` is NUL-terminated and `out` is writable for its
+        // length.
+        let len = unsafe { GetLongPathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+        match len as usize {
+            0 => return None,
+            // Too small: `len` is the size to have, its NUL included.
+            len if len >= out.len() => out.resize(len + 1, 0),
+            len => {
+                out.truncate(len);
+                return Some(out);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{VolumeHint, basic_info, stat_file};
+    use super::{VolumeHint, basic_info, basic_info_by_path, long_path, stat_file};
+    use std::os::windows::ffi::OsStrExt;
+
     use crate::test_support::{
         Scratch, frn_of, junction, mtime_of, own_info, set_mtime, volume_hint,
     };
@@ -291,6 +342,31 @@ mod tests {
             .arg("-h")
             .arg(&file)
             .status();
+    }
+
+    #[test]
+    fn a_path_reads_what_its_id_does() {
+        let scratch = Scratch::new("by-path");
+        let file = scratch.0.join("a file with a long name.txt");
+        std::fs::write(&file, b"x").expect("write");
+        set_mtime(&file, 1_000_000_000);
+        let hint = VolumeHint::open(&scratch.0.to_string_lossy()).expect("open the hint folder");
+        let wide = |p: &std::path::Path| -> Vec<u16> { p.as_os_str().encode_wide().collect() };
+        for path in [&file, &scratch.0] {
+            let by_id = basic_info(&hint, frn_of(&own_info(path)));
+            assert!(by_id.is_some());
+            assert_eq!(basic_info_by_path(&wide(path)), by_id);
+        }
+        assert_eq!(basic_info_by_path(&wide(&scratch.0.join("no"))), None);
+        let mut cut = wide(&file);
+        cut.extend([0, u16::from(b'x')]);
+        assert_eq!(basic_info_by_path(&cut), None);
+        assert_eq!(long_path(&cut), None);
+
+        // A long path stays one, whatever the first guess at its size.
+        let long = long_path(&wide(&file)).expect("the file is there");
+        assert!(long.ends_with(&wide(file.file_name().unwrap().as_ref())));
+        assert_eq!(long_path(&wide(&scratch.0.join("no"))), None);
     }
 
     /// The root folder of a volume opens as a hint by its path.

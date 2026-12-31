@@ -28,6 +28,8 @@ mod console;
 #[cfg(windows)]
 mod device_notify;
 #[cfg(windows)]
+mod dir_watch;
+#[cfg(windows)]
 mod elevation;
 #[cfg(windows)]
 mod file_layout;
@@ -78,6 +80,8 @@ pub use console::{ansi_to_string, ctrl_c_flag, persistent_handler, pipe_client_p
 #[cfg(windows)]
 pub use device_notify::{DeviceEvent, DeviceNotification};
 #[cfg(windows)]
+pub use dir_watch::{DirWatch, WatchRead};
+#[cfg(windows)]
 pub use number_format::{NumberFormat, number_format};
 #[cfg(windows)]
 pub use pages::{PAGE_BYTES, PAGES_ALIGN, decommit_tail, map_pages, unmap_pages};
@@ -106,7 +110,9 @@ pub use file_layout::{query_file_layout, query_file_layout_raw};
 pub use links::link_paths;
 
 #[cfg(windows)]
-pub use file_stat::{FileBasic, FileStat, VolumeHint, basic_info, stat_file};
+pub use file_stat::{
+    FileBasic, FileStat, VolumeHint, basic_info, basic_info_by_path, long_path, stat_file,
+};
 
 #[cfg(windows)]
 pub use pipe_sd::{PipeSecurity, build_pipe_security};

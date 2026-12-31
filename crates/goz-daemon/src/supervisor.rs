@@ -1367,7 +1367,7 @@ mod tests {
             guid_path: guid.into(),
             mounts: Vec::new(),
             is_fixed,
-            is_ntfs,
+            filesystem: if is_ntfs { "NTFS" } else { "" }.into(),
         }
     }
 

@@ -65,7 +65,7 @@ pub(crate) fn list_volumes() -> Result<Vec<VolumeInfo>> {
 
 /// Whether goz indexes `vol`: a fixed NTFS volume.
 pub(crate) fn indexable(vol: &VolumeInfo) -> bool {
-    vol.is_fixed && vol.is_ntfs
+    vol.is_fixed && vol.is_ntfs()
 }
 
 /// Bootstraps every fixed NTFS volume once, for `gozd scan`. A volume that

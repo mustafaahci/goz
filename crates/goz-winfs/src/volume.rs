@@ -1,7 +1,7 @@
 //! Volume discovery and owned volume handles.
 //!
 //! `enumerate_volumes` classifies every volume on the machine; the daemon
-//! keeps the ones that are `is_fixed && is_ntfs`. `open_volume` turns a volume
+//! keeps the fixed ones whose filesystem it can index. `open_volume` turns a volume
 //! GUID path into a `\\.\`-style device handle usable with the journal/MFT
 //! FSCTLs.
 
@@ -24,7 +24,7 @@ use crate::util::{from_wide_nul, to_wide_nul};
 /// Defined locally so we needn't pull in `Win32_System_WindowsProgramming`.
 const DRIVE_FIXED: u32 = 3;
 
-/// One classified volume. The daemon filters on `is_fixed && is_ntfs`.
+/// One classified volume.
 #[derive(Debug, Clone)]
 pub struct VolumeInfo {
     /// `\\?\Volume{GUID}\` with the trailing backslash, exactly as returned.
@@ -33,8 +33,16 @@ pub struct VolumeInfo {
     pub mounts: Vec<String>,
     /// `GetDriveType == DRIVE_FIXED`.
     pub is_fixed: bool,
-    /// `GetVolumeInformation` filesystem name is `"NTFS"`.
-    pub is_ntfs: bool,
+    /// The filesystem's name as Windows gives it (`NTFS`, `exFAT`, `FAT32`);
+    /// empty when the volume could not be read, or has none.
+    pub filesystem: String,
+}
+
+impl VolumeInfo {
+    /// Whether it has an MFT and can have a USN journal.
+    pub fn is_ntfs(&self) -> bool {
+        self.filesystem == "NTFS"
+    }
 }
 
 /// Enumerates every volume via `FindFirstVolumeW`/`FindNextVolumeW`,
@@ -79,7 +87,7 @@ pub fn enumerate_volumes() -> Result<Vec<VolumeInfo>, WinError> {
 }
 
 /// Classifies a single volume from its NUL-terminated GUID path buffer. All
-/// probing calls are best-effort: on failure the flag is `false`.
+/// probing calls are best-effort: what fails reads as `false` or empty.
 fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
     let guid_path = from_wide_nul(guid_wide);
     let guid_ptr = guid_wide.as_ptr();
@@ -88,7 +96,7 @@ fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
     let drive_type = unsafe { GetDriveTypeW(guid_ptr) };
     let is_fixed = drive_type == DRIVE_FIXED;
 
-    let mut fs_name = [0u16; 16];
+    let mut fs_name = [0u16; 32];
     // SAFETY: `guid_ptr` is NUL-terminated; the filesystem-name buffer holds
     // `fs_name.len()` wide chars; the other out params are null (not wanted).
     let ok = unsafe {
@@ -103,7 +111,10 @@ fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
             fs_name.len() as u32,
         )
     };
-    let is_ntfs = ok != 0 && from_wide_nul(&fs_name) == "NTFS";
+    let filesystem = match ok {
+        0 => String::new(),
+        _ => from_wide_nul(&fs_name),
+    };
 
     let mounts = query_mount_points(guid_ptr);
 
@@ -111,7 +122,7 @@ fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
         guid_path,
         mounts,
         is_fixed,
-        is_ntfs,
+        filesystem,
     }
 }
 
