@@ -13,6 +13,7 @@ pub mod escompat;
 pub mod fold;
 pub mod index;
 pub mod layout;
+pub mod notify;
 pub mod output;
 pub mod proto;
 pub mod query;
