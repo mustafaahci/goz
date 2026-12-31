@@ -84,6 +84,8 @@ pub struct DirList {
     shared: NonNull<Shared>,
     guarded: bool,
     reading: bool,
+    /// Somebody waits for the handle to close.
+    wanted: bool,
 }
 
 impl DirList {
@@ -94,9 +96,31 @@ impl DirList {
             code: windows_sys::Win32::Foundation::ERROR_INVALID_NAME,
             context: "CreateFileW (list)",
         })?;
+        let shared = Box::new(Shared {
+            oplock: OVERLAPPED::default(),
+            broken: REQUEST_OPLOCK_OUTPUT_BUFFER::default(),
+            read: IO_STATUS_BLOCK::default(),
+            buffer: [0; BUFFER_BYTES / 8],
+        });
+        // SAFETY: plain FFI; manual reset, not signaled, unnamed.
+        let event = || unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        let mut list = Self {
+            dir: INVALID_HANDLE_VALUE,
+            broke: event(),
+            read: event(),
+            shared: NonNull::from(Box::leak(shared)),
+            guarded: false,
+            reading: false,
+            wanted: false,
+        };
+        if list.broke.is_null() || list.read.is_null() {
+            return Err(last_error("CreateEventW (list)"));
+        }
+        // Between the open and the oplock a rename is still refused, and no
+        // flag makes the two one step for a folder: nothing else goes there.
         // SAFETY: `wide` is a NUL-terminated path; no security attributes and
         // no template handle are supplied.
-        let dir = unsafe {
+        list.dir = unsafe {
             CreateFileW(
                 wide.as_ptr(),
                 FILE_LIST_DIRECTORY,
@@ -107,27 +131,8 @@ impl DirList {
                 ptr::null_mut(),
             )
         };
-        if dir == INVALID_HANDLE_VALUE {
+        if list.dir == INVALID_HANDLE_VALUE {
             return Err(last_error("CreateFileW (list)"));
-        }
-        let shared = Box::new(Shared {
-            oplock: OVERLAPPED::default(),
-            broken: REQUEST_OPLOCK_OUTPUT_BUFFER::default(),
-            read: IO_STATUS_BLOCK::default(),
-            buffer: [0; BUFFER_BYTES / 8],
-        });
-        // SAFETY: plain FFI; manual reset, not signaled, unnamed.
-        let event = || unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-        let mut list = Self {
-            dir,
-            broke: event(),
-            read: event(),
-            shared: NonNull::from(Box::leak(shared)),
-            guarded: false,
-            reading: false,
-        };
-        if list.broke.is_null() || list.read.is_null() {
-            return Err(last_error("CreateEventW (list)"));
         }
         list.guard(REQUEST_OPLOCK_INPUT_FLAG_REQUEST)?;
         Ok(list)
@@ -188,7 +193,8 @@ impl DirList {
             GetOverlappedResult(self.dir, &raw const (*shared).oplock, &mut bytes, 0) != 0
                 && (*shared).broken.NewOplockLevel & OPLOCK_LEVEL_CACHE_READ != 0
         };
-        !kept && self.guard(REQUEST_OPLOCK_INPUT_FLAG_ACK).is_ok()
+        self.wanted = kept || self.guard(REQUEST_OPLOCK_INPUT_FLAG_ACK).is_err();
+        !self.wanted
     }
 
     /// The next names, waiting up to `timeout` for the disk. After an error
@@ -277,31 +283,57 @@ impl DirList {
     }
 }
 
-impl Drop for DirList {
-    fn drop(&mut self) {
-        // SAFETY: the handles are ours and closed once; an event the kernel
-        // still has to signal is kept alive by the request. `shared` came from
-        // a `Box` leaked in `open`, and is freed only once no request is
-        // pending: with a driver that does not end one, it stays leaked.
+impl DirList {
+    /// Closes the folder; `true` when somebody waited for that.
+    ///
+    /// The rename of a folder looks again once the handle it waited for is
+    /// closed, and is refused if another below it is open by then, with or
+    /// without an oplock. So let it through before opening the next folder.
+    pub fn close(mut self) -> bool {
+        self.shut()
+    }
+
+    fn shut(&mut self) -> bool {
+        // SAFETY: the handles are ours, and gone from `self` once closed; an
+        // event the kernel still has to signal is kept alive by the request.
+        // `shared` is only read once the oplock request has ended.
         unsafe {
             let ended = |event| WaitForSingleObject(event, END_WAIT_MS) == WAIT_OBJECT_0;
-            let mut free = true;
+            let shared = self.shared.as_ptr();
             if self.reading {
-                CancelIoEx(self.dir, (&raw const (*self.shared.as_ptr()).read).cast());
-                free = ended(self.read);
+                CancelIoEx(self.dir, (&raw const (*shared).read).cast());
+                self.reading = !ended(self.read);
             }
             // Closing ends the oplock. Cancelled first, it would leave the
             // handle open without one for a moment, and a rename refused.
-            CloseHandle(self.dir);
-            if self.guarded {
-                free &= ended(self.broke);
+            if self.dir != INVALID_HANDLE_VALUE {
+                CloseHandle(self.dir);
+                self.dir = INVALID_HANDLE_VALUE;
             }
+            if self.guarded {
+                self.guarded = !ended(self.broke);
+                self.wanted |= !self.guarded
+                    && (*shared).oplock.Internal == STATUS_SUCCESS as usize
+                    && (*shared).broken.NewOplockLevel & OPLOCK_LEVEL_CACHE_READ != 0;
+            }
+        }
+        self.wanted
+    }
+}
+
+impl Drop for DirList {
+    fn drop(&mut self) {
+        self.shut();
+        // SAFETY: the events are ours and closed once. `shared` came from a
+        // `Box` leaked in `open`, and is freed only once no request is
+        // pending: with a driver that does not end one, it stays leaked.
+        unsafe {
             for event in [self.broke, self.read] {
                 if !event.is_null() {
                     CloseHandle(event);
                 }
             }
-            if free {
+            if !self.guarded && !self.reading {
                 drop(Box::from_raw(self.shared.as_ptr()));
             }
         }
@@ -398,10 +430,27 @@ mod tests {
             assert!(!rename.is_finished(), "it waits, and is not refused");
             // An unanswered break of another kind hides it at first.
             while !matches!(list.next(SOON).unwrap(), ListRead::Wanted) {}
-            drop(list);
+            assert!(list.close());
             rename.join().unwrap().unwrap();
             fs::rename(&moved, &top).unwrap();
         }
+    }
+
+    /// A rename that comes when all has been read is noticed by the close.
+    #[test]
+    fn closing_says_whether_somebody_waited() {
+        let dir = tree("list-close");
+        let (top, moved) = (dir.0.join("top"), dir.0.join("moved"));
+        let mut list = open(&top.join("sub")).unwrap();
+        rest(&mut list).unwrap();
+        assert!(!list.close());
+
+        let mut list = open(&top.join("sub")).unwrap();
+        rest(&mut list).unwrap();
+        let rename = thread::spawn(move || fs::rename(top, moved));
+        thread::sleep(Duration::from_millis(200));
+        assert!(list.close());
+        rename.join().unwrap().unwrap();
     }
 
     /// Files that come and go in the folder do not stop its listing.
