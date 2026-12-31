@@ -42,6 +42,8 @@ struct Fake {
     style: Style,
     sizes: u64,
     failing: bool,
+    /// A folder that cannot be read.
+    broken: Option<&'static str>,
     lists: usize,
 }
 
@@ -60,6 +62,7 @@ impl Fake {
             style,
             sizes: 0,
             failing: false,
+            broken: None,
             lists: 0,
         }
     }
@@ -178,7 +181,7 @@ impl Fake {
 
     fn list(&mut self, path: &[u8]) -> Listing {
         self.lists += 1;
-        if self.failing {
+        if self.failing || self.broken.is_some_and(|b| b.as_bytes() == path) {
             return Listing::Failed;
         }
         let dir = self
@@ -237,8 +240,14 @@ impl Run {
 
     /// Reads every change, `batch` to a buffer.
     fn drain(&mut self, batch: usize) {
-        while !self.fs.events.is_empty() {
-            let n = self.fs.events.len().min(batch);
+        self.drain_some(batch, self.fs.events.len());
+    }
+
+    /// Reads the `count` oldest changes.
+    fn drain_some(&mut self, batch: usize, count: usize) {
+        let left = self.fs.events.len() - count;
+        while self.fs.events.len() > left {
+            let n = (self.fs.events.len() - left).min(batch);
             let changes: Vec<Change> = self.fs.events.drain(..n).collect();
             self.sync.on_changes(&mut self.index, &changes, self.now);
         }
@@ -257,6 +266,22 @@ impl Run {
         self.drain(batch);
         self.sync.apply(&mut self.index, listing, 5, self.now);
         true
+    }
+
+    /// [`Self::turn`] for a watch that is never idle: some changes are not
+    /// read before the job, and of those after it only the ones recorded when
+    /// the read ended.
+    fn busy_turn(&mut self, batch: usize, mut during: impl FnMut(&mut Fake, usize)) {
+        self.drain_some(batch, self.fs.events.len() / 2);
+        let Some(job) = self.sync.next_job(&mut self.index, self.now) else {
+            return;
+        };
+        during(&mut self.fs, 0);
+        let listing = self.fs.list(&job.path);
+        let recorded = self.fs.events.len();
+        during(&mut self.fs, 1);
+        self.drain_some(batch, recorded);
+        self.sync.apply(&mut self.index, listing, 5, self.now);
     }
 
     /// Runs until nothing waits.
@@ -561,6 +586,69 @@ fn accents_tell_folders_apart_and_case_does_not() {
     r.check();
 }
 
+#[test]
+fn one_accent_spelled_two_ways_is_two_folders() {
+    for swap in [false, true] {
+        let mut r = Run::new(Style::Fat);
+        let mut names = ["caf\u{e9}", "cafe\u{301}"];
+        if swap {
+            names.reverse();
+        }
+        let folders = names.map(|n| r.fs.create(0, n, true).unwrap());
+        r.settle();
+        for f in folders {
+            r.fs.create(f, "new", false);
+            r.settle();
+            r.check();
+        }
+        r.fs.rename(folders[1], 0, "moved");
+        r.settle();
+        r.check();
+    }
+}
+
+/// Another sync takes the index over: it adds entries without replacing any.
+#[test]
+fn a_sync_goes_on_with_the_index_of_another() {
+    let (mut r, [docs, ..]) = Run::sample(Style::Fat);
+    r.index.optimize_storage();
+    let kept = r.id("docs\\deep");
+    r.fs.create(docs, "missed", true);
+    r.fs.events.clear();
+    r.sync = TreeSync::resume(&r.index, 2, r.sync.next_id(), TIMING, r.now);
+    r.settle();
+    r.check();
+    assert_eq!(r.id("docs\\deep"), kept);
+}
+
+/// Reading another folder says nothing about the one that could not be read.
+#[test]
+fn a_folder_that_was_not_read_is_counted_until_it_is() {
+    let (mut r, [docs, ..]) = Run::sample(Style::Fat);
+    r.fs.broken = Some("docs");
+    r.sync.resync(&r.index, r.now);
+    while !r.sync.is_built() {
+        r.turn(usize::MAX, |_, _| {});
+    }
+    assert_eq!(r.sync.failed_in_a_row(), 0);
+    assert_eq!(r.sync.unread_folders(), 1);
+    r.check(); // it keeps what it had
+
+    r.fs.broken = None;
+    r.settle();
+    assert_eq!(r.sync.unread_folders(), 0);
+
+    r.fs.broken = Some("docs");
+    r.sync.resync(&r.index, r.now);
+    while !r.sync.is_built() {
+        r.turn(usize::MAX, |_, _| {});
+    }
+    r.fs.delete(docs);
+    r.settle();
+    assert_eq!(r.sync.unread_folders(), 0, "it is gone");
+    r.check();
+}
+
 #[derive(Clone, Debug)]
 enum Op {
     Create(usize, u8, bool),
@@ -575,10 +663,10 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        5 => (any::<usize>(), 0u8..6, any::<bool>()).prop_map(|(p, n, d)| Op::Create(p, n, d)),
+        5 => (any::<usize>(), 0u8..7, any::<bool>()).prop_map(|(p, n, d)| Op::Create(p, n, d)),
         1 => any::<usize>().prop_map(Op::Write),
         2 => any::<usize>().prop_map(Op::Delete),
-        5 => (any::<usize>(), any::<usize>(), 0u8..6).prop_map(|(t, p, n)| Op::Rename(t, p, n)),
+        5 => (any::<usize>(), any::<usize>(), 0u8..7).prop_map(|(t, p, n)| Op::Rename(t, p, n)),
         3 => (any::<usize>(), any::<bool>(), any::<Option<usize>>())
             .prop_map(|(t, aside, by)| Op::Replace(t, aside, by)),
     ]
@@ -596,7 +684,9 @@ fn run_op(fs: &mut Fake, op: &Op) {
             .collect()
     };
     let pick = |v: Vec<usize>, sel: usize| v.get(sel % v.len().max(1)).copied();
-    let name = |n: u8| ["a", "b", "c", "A", "é", "e"][usize::from(n)];
+    // The last is an é too, spelled as macOS does: another name.
+    let names = ["a", "b", "c", "A", "é", "e", "e\u{301}"];
+    let name = |n: u8| names[usize::from(n)];
     match *op {
         Op::Create(p, n, dir) => {
             let p = pick(live(fs, true), p).unwrap();
@@ -650,10 +740,10 @@ proptest! {
     fn the_index_converges(
         before in ops(25),
         // Each turn: changes before it, before the read, before its use, the
-        // size of a buffer, the time that passes, and whether the changes
-        // before it are lost.
+        // size of a buffer, the time that passes, whether the changes before
+        // it are lost, and whether the watch is never idle.
         turns in prop::collection::vec(
-            (ops(3), ops(3), ops(3), 1usize..4, 0u64..60, prop::bool::weighted(0.1)),
+            (ops(3), ops(3), ops(3), 1usize..4, 0u64..60, prop::bool::weighted(0.1), any::<bool>()),
             0..30,
         ),
         pairs in any::<bool>(),
@@ -666,7 +756,7 @@ proptest! {
         for op in &before {
             run_op(&mut r.fs, op);
         }
-        for (first, reading, using, batch, pass, lost) in &turns {
+        for (first, reading, using, batch, pass, lost, busy) in &turns {
             for op in first {
                 run_op(&mut r.fs, op);
             }
@@ -674,11 +764,16 @@ proptest! {
                 r.fs.events.clear();
                 r.sync.resync(&r.index, r.now);
             }
-            r.turn(*batch, |fs, at| {
+            let during = |fs: &mut Fake, at| {
                 for op in if at == 0 { reading } else { using } {
                     run_op(fs, op);
                 }
-            });
+            };
+            if *busy {
+                r.busy_turn(*batch, during);
+            } else {
+                r.turn(*batch, during);
+            }
             r.now += pass;
         }
         r.settle();

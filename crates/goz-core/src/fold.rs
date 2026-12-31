@@ -253,6 +253,17 @@ fn lower_char(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
+/// Whether two names differ at most in case, which is how a filesystem that
+/// ignores case compares them. Unlike [`fold_exact`] it tells a composed `é`
+/// from a decomposed one: a folder can hold both.
+pub(crate) fn same_ignoring_case(a: &[u8], b: &[u8]) -> bool {
+    let lower = |cp| char::from_u32(cp).map_or(cp, |c| u32::from(lower_char(c)));
+    a == b
+        || CodePoints::new(a)
+            .map(lower)
+            .eq(CodePoints::new(b).map(lower))
+}
+
 /// Encodes one code point as WTF-8 (surrogates permitted).
 fn encode(cp: u32, out: &mut Vec<u8>) {
     if cp < 0x80 {

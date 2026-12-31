@@ -9,10 +9,10 @@
 //!
 //! The caller owns the I/O and calls, in a loop:
 //!
-//! 1. [`TreeSync::on_changes`] for every buffer the watch gives, until it is
-//!    idle;
+//! 1. [`TreeSync::on_changes`] for the buffers the watch gives;
 //! 2. [`TreeSync::next_job`], and reads the folder it names;
-//! 3. `on_changes` again, until the watch is idle;
+//! 3. `on_changes` again, for at least every change recorded before that read
+//!    ended;
 //! 4. [`TreeSync::apply`] with what it read.
 //!
 //! Step 3 is what makes this correct. A folder is read by its path, and
@@ -28,7 +28,7 @@
 //! waiting the index equals the volume. A lost notification breaks that until
 //! every folder has been read again, which [`TreeSync::resync`] sets off.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::fold::fold_exact;
 use crate::index::{ListedEntry, ListingOutcome, Resolved, VolumeIndex, WALK_ROOT_FRN};
@@ -136,6 +136,8 @@ pub struct TreeSync {
     /// The old name of a rename whose new name is in the next buffer.
     renamed_old: Option<(Vec<u8>, u64)>,
     failed_in_a_row: u32,
+    /// Folders that could not be read when last tried.
+    unread: HashSet<Frn>,
     short_names: Vec<Vec<u8>>,
 }
 
@@ -152,8 +154,27 @@ impl TreeSync {
             reading: None,
             renamed_old: None,
             failed_in_a_row: 0,
+            unread: HashSet::new(),
             short_names: Vec::new(),
         }
+    }
+
+    /// Goes on with an index an earlier `TreeSync` kept, whose next id was
+    /// `next_id`: every folder is read again into it.
+    pub fn resume(index: &VolumeIndex, build: u16, next_id: u64, timing: Timing, now: u64) -> Self {
+        let mut sync = Self {
+            next_id,
+            ..Self::new(build, timing, now)
+        };
+        sync.resync(index, now);
+        sync
+    }
+
+    /// The next id's low 48 bits, for [`Self::resume`]. The index takes these
+    /// for an NTFS record number: a new entry with the ones of another
+    /// replaces it, whatever the build in the high bits.
+    pub fn next_id(&self) -> u64 {
+        self.next_id
     }
 
     /// Has every folder read again: after changes were lost, when any folder
@@ -164,6 +185,7 @@ impl TreeSync {
         self.waiting = Waiting::default();
         self.reading = None;
         self.renamed_old = None;
+        self.unread.clear();
         // From the root down, as the first build reads them.
         self.fresh = index.folders().map(|f| (f, now)).collect();
         self.fresh.reverse();
@@ -195,8 +217,13 @@ impl TreeSync {
         }
         // Changes add nothing, so fewer entries is the sign of a removal.
         if index.len() < before {
-            self.waiting.forget_removed(index);
+            self.forget_removed(index);
         }
+    }
+
+    fn forget_removed(&mut self, index: &VolumeIndex) {
+        self.waiting.forget_removed(index);
+        self.unread.retain(|&f| index.is_folder(f));
     }
 
     /// Whether a rename's new name is still to come. It follows at once, and
@@ -208,8 +235,7 @@ impl TreeSync {
 
     /// The next folder to read, `None` while none is due.
     ///
-    /// Call it once the watch is idle. A job not yet applied is given up and
-    /// its folder waits again.
+    /// A job not yet applied is given up and its folder waits again.
     pub fn next_job(&mut self, index: &mut VolumeIndex, now: u64) -> Option<Job> {
         self.settle_rename(index, now);
         if let Some(r) = self.reading.take() {
@@ -243,7 +269,8 @@ impl TreeSync {
     }
 
     /// Applies what the last [`Self::next_job`]'s folder was found to hold.
-    /// The watch must have been drained since the folder was read.
+    /// Every change recorded before the read ended must have been given to
+    /// [`Self::on_changes`].
     pub fn apply(
         &mut self,
         index: &mut VolumeIndex,
@@ -265,6 +292,7 @@ impl TreeSync {
         match (listing, index.parent_frn(reading.folder)) {
             (Listing::Entries(entries), _) => {
                 self.failed_in_a_row = 0;
+                self.unread.remove(&reading.folder);
                 let (build, next_id) = (self.build, &mut self.next_id);
                 let mut mint = || {
                     let id = *next_id;
@@ -277,7 +305,7 @@ impl TreeSync {
                 self.fresh
                     .extend(out.new_folders.iter().rev().map(|&f| (f, now)));
                 if out.removed > 0 {
-                    self.waiting.forget_removed(index);
+                    self.forget_removed(index);
                 }
                 out
             }
@@ -290,6 +318,7 @@ impl TreeSync {
             }
             (Listing::Failed, _) | (Listing::Gone, None) => {
                 self.failed_in_a_row += 1;
+                self.unread.insert(reading.folder);
                 self.retry(&reading, now);
                 ListingOutcome::default()
             }
@@ -337,12 +366,17 @@ impl TreeSync {
         self.failed_in_a_row
     }
 
+    /// Folders that could not be read when last tried, whatever was read
+    /// since. While there are any, the index lacks what they hold.
+    pub fn unread_folders(&self) -> usize {
+        self.unread.len()
+    }
+
     /// Takes the changed paths that go through what looks like a short (8.3)
     /// name the index does not know. Windows does not promise a long name in
     /// a notification, and the folder meant cannot be told from here: the
-    /// caller expands the path and, if that gives another one, reports it as
-    /// a change again. A path that is no longer there needs nothing: what
-    /// removed or renamed it is reported too.
+    /// caller expands as much of the path as still exists and, if that gives
+    /// another one, reports it as a change again.
     pub fn take_short_names(&mut self) -> Vec<Vec<u8>> {
         core::mem::take(&mut self.short_names)
     }

@@ -6,7 +6,7 @@
 //! before them: none of this leaves anything under lost+found.
 
 use super::{ListedEntry, ListingOutcome, Resolved, VolumeIndex};
-use crate::fold::{fold, fold_exact};
+use crate::fold::{fold, same_ignoring_case};
 use crate::index::columns::{self, ATTRIB_UNKNOWN, Column};
 use crate::index::store::{EntryFlags, NameId};
 use crate::types::{EntryIdx, Frn};
@@ -55,13 +55,22 @@ impl VolumeIndex {
             .map(|idx| self.entries.frn(idx))
     }
 
-    /// The folder in `parent` named `name`, ignoring case. The scope index
-    /// ignores accents too and a filesystem does not, so its candidates are
-    /// compared again.
+    /// The folder in `parent` named `name`, else one whose name differs only in
+    /// case. The scope index ignores accents and how they are spelled, and a
+    /// filesystem does not, so its candidates are compared again.
     fn child_folder(&self, parent: EntryIdx, name: &[u8]) -> Option<EntryIdx> {
-        let (folded, exact) = (fold(name), fold_exact(name));
-        self.child_dirs(parent, &folded)
-            .find(|&idx| fold_exact(self.names.raw_bytes(self.entries.name_id(idx))) == exact)
+        let folded = fold(name);
+        let named = |idx: EntryIdx| self.names.raw_bytes(self.entries.name_id(idx));
+        let mut other_case = None;
+        for idx in self.child_dirs(parent, &folded) {
+            if named(idx) == name {
+                return Some(idx);
+            }
+            if same_ignoring_case(named(idx), name) {
+                other_case = Some(idx);
+            }
+        }
+        other_case
     }
 
     /// The entry of `parent` with the name `id`. Goes through the entries of
