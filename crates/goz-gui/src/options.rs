@@ -791,6 +791,8 @@ impl Dialog {
         let mut problems = Vec::new();
         let mut any = false;
         let language = crate::text::lang();
+        // gozd's settings are on two pages: one prompt for both.
+        let together = crate::indexes::applying();
         for held in &self.pages {
             let h = held.hwnd.get();
             if h.is_null() || !held.dirty.replace(false) {
@@ -799,6 +801,7 @@ impl Dialog {
             held.page.apply(self.app, h, &mut problems);
             any = true;
         }
+        drop(together);
         enable(dlg, APPLY, false);
         if any {
             self.app.options_applied(problems);

@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dialog::Class;
-use crate::indexes::{IndexChange, IndexConfig, IndexSettings, Key};
+use crate::indexes::{Changes, IndexChange, IndexConfig, IndexSettings, Key};
 use crate::options::{Page, RESTORE, Rows, checked, enable, order, set_check, set_text};
 use crate::win::{self, Msg, parcel};
 use crate::window::App;
@@ -263,14 +263,13 @@ impl Indexes {
     /// page shows what gozd has; window `hwnd` is told how it went.
     fn send(&self, change: IndexChange, hwnd: HWND) -> Option<JoinHandle<()>> {
         let hwnd = hwnd as usize;
+        let batch = crate::indexes::add(Changes {
+            config: change,
+            ..Changes::default()
+        });
         self.request(
             move |source| {
-                let said = match source.set(&change) {
-                    Ok(done) => done,
-                    Err(why) => {
-                        crate::text::fmt("gozd's index settings were not changed: {}", &[&why])
-                    }
-                };
+                let said = batch.make(source);
                 (source.get(), said)
             },
             move |said| {
@@ -605,7 +604,6 @@ impl Page for Indexes {
 mod tests {
     use super::*;
     use crate::indexes::Volume;
-    use goz_core::proto::VolumeChange;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
@@ -631,23 +629,19 @@ mod tests {
             Ok(*self.config.lock().unwrap())
         }
 
-        fn set(&self, change: &IndexChange) -> Result<String, String> {
-            self.go.lock().unwrap().recv().map_err(|e| e.to_string())?;
+        fn change(&self, changes: &Changes) -> String {
+            self.go.lock().unwrap().recv().unwrap();
             let mut c = self.config.lock().unwrap();
-            for (name, on) in change.pairs() {
+            for (name, on) in changes.config.pairs() {
                 if let Some(k) = Key::named(name) {
                     c.set(k, on);
                 }
             }
-            Ok("changed".into())
+            "changed".into()
         }
 
         fn volumes(&self) -> Result<Vec<Volume>, String> {
             Ok(Vec::new())
-        }
-
-        fn change_volume(&self, _name: &str, _change: &VolumeChange) -> Result<String, String> {
-            Ok(String::new())
         }
     }
 

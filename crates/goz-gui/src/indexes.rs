@@ -10,14 +10,15 @@
 //! [`source`] gives the gozd-backed [`GozdConfig`] when gozd lists the
 //! "config" feature (W9 stream B2): `GetConfig` reads the settings, and a
 //! change goes to gozd as `SetConfig` when goz-gui runs as an elevated
-//! administrator, else through one elevated `goz.exe --config set KEY=0|1
-//! ...` (one UAC prompt), and is read back. A gozd without the feature
+//! administrator, else through one elevated `goz.exe` (one UAC prompt,
+//! however much is changed: see [`Batch`]), and is read back. A gozd without the feature
 //! (v0.6.0) gets [`NoConfig`], which says why the settings cannot be shown,
 //! and the page shows them as unavailable rather than pretend to read or
 //! save them.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::win;
 use goz_core::proto::{
@@ -186,6 +187,24 @@ impl IndexChange {
         self.on.iter().all(Option::is_none) && self.rescan_hours.is_none()
     }
 
+    /// How many settings it changes.
+    fn len(&self) -> usize {
+        self.pairs().len() + usize::from(self.rescan_hours.is_some())
+    }
+
+    /// Those of them, by gozd's names, that `now` does not have so.
+    fn missed(&self, now: &IndexConfig) -> Vec<&'static str> {
+        let pairs = self.pairs().into_iter();
+        let mut missed: Vec<_> = pairs
+            .filter(|&(name, on)| Key::named(name).is_some_and(|k| now.get(k) != on))
+            .map(|(name, _)| name)
+            .collect();
+        if self.rescan_hours.is_some_and(|h| now.rescan_hours != h) {
+            missed.push(RESCAN_HOURS_KEY);
+        }
+        missed
+    }
+
     /// What it turns on and off, by gozd's names.
     pub fn pairs(&self) -> Vec<(&'static str, bool)> {
         Key::ALL
@@ -218,6 +237,218 @@ impl IndexChange {
             out.push_str(&format!(" {RESCAN_HOURS_KEY}={hours}"));
         }
         out
+    }
+}
+
+/// What one Apply, or one button, changes of gozd's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Changes {
+    pub config: IndexChange,
+    /// Volumes by [`Volume::name`], and what to do to each.
+    pub volumes: Vec<(String, VolumeChange)>,
+}
+
+/// One request of gozd.
+enum Step<'a> {
+    Config(&'a IndexChange),
+    Volume(&'a str, &'a VolumeChange),
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.config.is_empty() && self.volumes.is_empty()
+    }
+
+    fn add(&mut self, other: Changes) {
+        for (slot, new) in self.config.on.iter_mut().zip(other.config.on) {
+            *slot = new.or(*slot);
+        }
+        self.config.rescan_hours = other.config.rescan_hours.or(self.config.rescan_hours);
+        self.volumes.extend(other.volumes);
+    }
+
+    /// The requests in the order to make them. gozd deletes the saved index of
+    /// a volume no longer wanted, so one that is wanted before and after must
+    /// be so in between: volumes chosen come before the options, and those left
+    /// to the options after.
+    fn steps(&self) -> Vec<Step<'_>> {
+        let chosen = |c: &VolumeChange| {
+            let left = [VolumeChoice::Auto, VolumeChoice::Exclude].map(VolumeChange::Choose);
+            !left.contains(c)
+        };
+        let of = |first: bool| {
+            let volumes = self.volumes.iter().filter(move |(_, c)| chosen(c) == first);
+            volumes.map(|(name, c)| Step::Volume(name, c))
+        };
+        let config = (!self.config.is_empty()).then_some(Step::Config(&self.config));
+        of(true).chain(config).chain(of(false)).collect()
+    }
+
+    /// Makes them as the administrator this process is, up to one that fails.
+    fn make(&self) -> Result<(), String> {
+        for step in self.steps() {
+            match step {
+                Step::Config(change) => drop(crate::client::set_config(change.to_gozd())?),
+                Step::Volume(name, change) => {
+                    drop(crate::client::change_volume(
+                        name.to_owned(),
+                        change.clone(),
+                    )?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The arguments of `goz.exe` that make them, up to one that fails.
+    /// `--changes` only for several: a goz.exe before 0.10.1 refuses it.
+    fn goz_args(&self) -> Result<String, String> {
+        /// Windows takes 32,767 UTF-16 units, the program's path included.
+        const MOST: usize = 30_000;
+        let args: Vec<_> = self
+            .steps()
+            .iter()
+            .map(Step::goz_args)
+            .collect::<Result<_, _>>()?;
+        let several = if args.len() > 1 { "--changes " } else { "" };
+        let args = format!("-argv {several}{}", args.join(" "));
+        if args.encode_utf16().count() > MOST {
+            return Err(crate::text::tr("the folders are too many for one command").into());
+        }
+        Ok(args)
+    }
+
+    /// The status bar's words, for how making them ended and what gozd said
+    /// `before` and `after`. A failure says nothing of what was made until
+    /// then, or whether only the answer was lost.
+    fn outcome(
+        &self,
+        made: Result<(), String>,
+        before: Result<(IndexConfig, Vec<Volume>), String>,
+        after: Result<(IndexConfig, Vec<Volume>), String>,
+    ) -> String {
+        let not =
+            |why: &str| crate::text::fmt("gozd's index settings were not changed: {}", &[&why]);
+        let why = match (made, &after) {
+            (Ok(()), Ok((config, _))) => match self.config.missed(config) {
+                missed if missed.is_empty() => return self.done().into(),
+                missed => crate::text::fmt("gozd kept {} as it was", &[&missed.join(", ")]),
+            },
+            (Ok(()), Err(why)) => return not(why),
+            (Err(why), _) => why,
+        };
+        let (Ok((_, before)), Ok((config, after))) = (before, after) else {
+            return not(&why);
+        };
+        let mut kept: Vec<&str> = self.config.missed(&config);
+        let settings = |volumes: &[Volume], name: &str| {
+            let volume = volumes.iter().find(|v| v.name() == name)?;
+            Some((volume.fat.choice, volume.fat.only.clone()))
+        };
+        for (name, change) in &self.volumes {
+            let set = matches!(change, VolumeChange::Choose(_) | VolumeChange::Only(_));
+            if !set || settings(&before, name) == settings(&after, name) {
+                kept.push(name);
+            }
+        }
+        let all = self.config.len() + self.volumes.len();
+        match kept.len() {
+            0 => self.done().into(),
+            n if n == all => not(&why),
+            _ => crate::text::fmt(
+                "Some of gozd's index settings were changed, but not {}: {}",
+                &[&kept.join(", "), &why],
+            ),
+        }
+    }
+
+    fn done(&self) -> &'static str {
+        let done = match &*self.volumes {
+            [(_, VolumeChange::Rescan)] => "Every folder is read again",
+            [(_, VolumeChange::Pause)] => "Reading every folder waits until it is resumed",
+            [(_, VolumeChange::Resume)] => "Reading every folder goes on",
+            [(_, VolumeChange::Forget)] => "What was saved of the volume is deleted",
+            _ => "gozd's index settings were changed",
+        };
+        crate::text::tr(done)
+    }
+}
+
+impl Step<'_> {
+    fn goz_args(&self) -> Result<String, String> {
+        match self {
+            Step::Config(change) => Ok(change.goz_args()),
+            Step::Volume(name, change) => volume_args(name, change),
+        }
+    }
+}
+
+/// The changes of every page of one Apply, made together so that Windows asks
+/// for an administrator once. Each page adds its own ([`add`]) and waits for
+/// the words on all of them on a thread of its own ([`Batch::make`]).
+#[derive(Default)]
+pub struct Batch {
+    changes: Mutex<Changes>,
+    /// No page adds any more.
+    whole: Mutex<bool>,
+    became_whole: Condvar,
+    said: OnceLock<String>,
+}
+
+thread_local! {
+    /// The batch of the Apply under way on this thread.
+    static APPLYING: RefCell<Option<Arc<Batch>>> = const { RefCell::new(None) };
+}
+
+/// An Apply under way: what is added until it is dropped is made together.
+pub struct Applying(Arc<Batch>);
+
+pub fn applying() -> Applying {
+    let batch = Arc::<Batch>::default();
+    APPLYING.set(Some(batch.clone()));
+    Applying(batch)
+}
+
+impl Drop for Applying {
+    fn drop(&mut self) {
+        APPLYING.take();
+        self.0.end();
+    }
+}
+
+/// Adds `changes` to the Apply under way, or to a batch of their own.
+pub fn add(changes: Changes) -> Arc<Batch> {
+    let under_way = APPLYING.with_borrow(Clone::clone);
+    let alone = under_way.is_none();
+    let batch = under_way.unwrap_or_default();
+    let mut all = batch.changes.lock().unwrap_or_else(PoisonError::into_inner);
+    all.add(changes);
+    drop(all);
+    if alone {
+        batch.end();
+    }
+    batch
+}
+
+impl Batch {
+    fn end(&self) {
+        *self.whole.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.became_whole.notify_all();
+    }
+
+    /// Once no page adds any more, has `source` make the changes, unless
+    /// another page did; the status bar's words on them.
+    pub fn make(&self, source: &dyn IndexSettings) -> String {
+        let whole = self.whole.lock().unwrap_or_else(PoisonError::into_inner);
+        let waited = self.became_whole.wait_while(whole, |whole| !*whole);
+        drop(waited.unwrap_or_else(PoisonError::into_inner));
+        let all = || {
+            self.changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
+        self.said.get_or_init(|| source.change(&all())).clone()
     }
 }
 
@@ -264,8 +495,8 @@ pub fn progress(walk: &WalkInfo) -> Option<String> {
 }
 
 /// The arguments of `goz.exe` that make `change` to the volume called `name`.
-/// They are read as most programs read theirs (`-argv`), so quotes around a
-/// name hold whatever a path may have in it.
+/// They are to be read as most programs read theirs (`-argv`), so quotes
+/// around a name hold whatever a path may have in it.
 fn volume_args(name: &str, change: &VolumeChange) -> Result<String, String> {
     let (what, folders) = match change {
         VolumeChange::Choose(VolumeChoice::Include) => ("include", &[][..]),
@@ -278,7 +509,7 @@ fn volume_args(name: &str, change: &VolumeChange) -> Result<String, String> {
         VolumeChange::Resume => ("resume", &[][..]),
         VolumeChange::Forget => ("forget", &[][..]),
     };
-    let mut out = format!("-argv --volumes {what}");
+    let mut out = format!("--volumes {what}");
     for arg in std::iter::once(name).chain(folders.iter().map(String::as_str)) {
         // No path has a quote, and one at the end would be taken for an
         // escape: this runs as administrator.
@@ -297,15 +528,12 @@ pub trait IndexSettings: Send + Sync {
     /// The settings now, or why they cannot be had.
     fn get(&self) -> Result<IndexConfig, String>;
 
-    /// Changes what `change` sets: the status bar's words when done, or
-    /// why it was not (gozd's "needs administrator").
-    fn set(&self, change: &IndexChange) -> Result<String, String>;
-
     /// The exFAT and FAT32 volumes, or why they cannot be had.
     fn volumes(&self) -> Result<Vec<Volume>, String>;
 
-    /// Changes the one called `name`, as [`Self::set`].
-    fn change_volume(&self, name: &str, change: &VolumeChange) -> Result<String, String>;
+    /// Makes `changes`; the status bar's words on what was changed, and why
+    /// what was not (gozd's "needs administrator").
+    fn change(&self, changes: &Changes) -> String;
 }
 
 /// A gozd that cannot report or change its settings: gozd 0.6 and older,
@@ -332,16 +560,12 @@ impl IndexSettings for NoConfig {
         Err(NoConfig::reason())
     }
 
-    fn set(&self, _change: &IndexChange) -> Result<String, String> {
-        Err(NoConfig::reason())
-    }
-
     fn volumes(&self) -> Result<Vec<Volume>, String> {
         Err(NoConfig::reason())
     }
 
-    fn change_volume(&self, _name: &str, _change: &VolumeChange) -> Result<String, String> {
-        Err(NoConfig::reason())
+    fn change(&self, _changes: &Changes) -> String {
+        NoConfig::reason()
     }
 }
 
@@ -358,34 +582,6 @@ impl IndexSettings for GozdConfig {
         })
     }
 
-    fn set(&self, change: &IndexChange) -> Result<String, String> {
-        if change.is_empty() {
-            return Ok(crate::text::tr("gozd's index settings are as they were").into());
-        }
-        if is_elevated() {
-            crate::client::set_config(change.to_gozd())?;
-        } else {
-            run_goz(&change.goz_args())?;
-        }
-        let now = self.get()?;
-        let mut missed: Vec<&str> = change
-            .pairs()
-            .into_iter()
-            .filter(|&(name, on)| Key::named(name).is_some_and(|k| now.get(k) != on))
-            .map(|(name, _)| name)
-            .collect();
-        if change.rescan_hours.is_some_and(|h| now.rescan_hours != h) {
-            missed.push(RESCAN_HOURS_KEY);
-        }
-        if !missed.is_empty() {
-            return Err(crate::text::fmt(
-                "gozd kept {} as it was",
-                &[&missed.join(", ")],
-            ));
-        }
-        Ok(crate::text::tr("gozd's index settings were changed").into())
-    }
-
     fn volumes(&self) -> Result<Vec<Volume>, String> {
         let mut status = crate::client::index_status()?.volumes;
         let with_status = |fat: FatVolume| Volume {
@@ -399,20 +595,24 @@ impl IndexSettings for GozdConfig {
         Ok(volumes.into_iter().map(with_status).collect())
     }
 
-    fn change_volume(&self, name: &str, change: &VolumeChange) -> Result<String, String> {
-        if is_elevated() {
-            crate::client::change_volume(name.to_owned(), change.clone())?;
-        } else {
-            run_goz(&volume_args(name, change)?)?;
+    fn change(&self, changes: &Changes) -> String {
+        if changes.is_empty() {
+            return crate::text::tr("gozd's index settings are as they were").into();
         }
-        let done = match change {
-            VolumeChange::Choose(_) | VolumeChange::Only(_) => "gozd's index settings were changed",
-            VolumeChange::Rescan => "Every folder is read again",
-            VolumeChange::Pause => "Reading every folder waits until it is resumed",
-            VolumeChange::Resume => "Reading every folder goes on",
-            VolumeChange::Forget => "What was saved of the volume is deleted",
+        let now = || {
+            let volumes = match &*changes.volumes {
+                [] => Vec::new(),
+                _ => self.volumes()?,
+            };
+            Ok::<_, String>((self.get()?, volumes))
         };
-        Ok(crate::text::tr(done).into())
+        let before = now();
+        let made = if is_elevated() {
+            changes.make()
+        } else {
+            changes.goz_args().and_then(|args| run_goz(&args))
+        };
+        changes.outcome(made, before, now())
     }
 }
 
@@ -582,7 +782,7 @@ mod tests {
     fn a_volumes_change_survives_the_command_line() {
         use goz_core::escompat::{Command, VolumesCommand, parse_command_line};
         let read = |args: &str| {
-            let line = format!(r#""C:\Program Files\goz\goz.exe" {args}"#);
+            let line = format!(r#""C:\Program Files\goz\goz.exe" -argv {args}"#);
             match parse_command_line(&line) {
                 Ok(Command::Run(plan)) => plan.volumes,
                 other => panic!("{line}: {other:?}"),
@@ -614,7 +814,7 @@ mod tests {
         }
         assert_eq!(
             volume_args("X:", &only(&[r"a b\"])).unwrap(),
-            r#"-argv --volumes only "X:" "a b""#
+            r#"--volumes only "X:" "a b""#
         );
         assert!(
             volume_args("X:", &only(&[]))
@@ -626,12 +826,177 @@ mod tests {
         }
     }
 
+    /// Several changes are one run of goz.exe, in an order in which no volume
+    /// is unwanted between two requests that want it.
+    #[test]
+    fn several_changes_are_one_command() {
+        use goz_core::escompat::{Command, GozdChange, parse_command_line};
+        let old = IndexConfig::default();
+        let mut new = old;
+        new.set(Key::IndexFatVolumes, true);
+        let config = old.change_to(&new);
+        let choose = VolumeChange::Choose;
+        let only = VolumeChange::Only(vec!["--config".into(), "a b".into()]);
+        let mut all = Changes {
+            config,
+            volumes: Vec::new(),
+        };
+        assert_eq!(
+            all.goz_args().unwrap(),
+            "-argv --config set index_fat_volumes=1"
+        );
+        all.volumes = vec![
+            ("X:".into(), choose(VolumeChoice::Auto)),
+            ("Y:".into(), only.clone()),
+            ("Z:".into(), choose(VolumeChoice::Exclude)),
+        ];
+        let line = format!("goz.exe {}", all.goz_args().unwrap());
+        let Ok(Command::Run(plan)) = parse_command_line(&line) else {
+            panic!("refused: {line}");
+        };
+        let volume = |volume: &str, change| GozdChange::Volume {
+            volume: volume.into(),
+            change,
+        };
+        assert_eq!(
+            plan.changes,
+            [
+                volume("Y:", only),
+                GozdChange::Config(config.to_gozd()),
+                volume("X:", choose(VolumeChoice::Auto)),
+                volume("Z:", choose(VolumeChoice::Exclude)),
+            ]
+        );
+        let long = VolumeChange::Only(vec!["x".repeat(200); 200]);
+        all.volumes.push(("V:".into(), long));
+        assert!(all.goz_args().is_err());
+    }
+
+    /// The words are true of what gozd has, however the run ended.
+    #[test]
+    fn a_change_made_in_part_says_what_was_not() {
+        let old = IndexConfig::default();
+        let mut new = old;
+        new.set(Key::FatLowPriority, false);
+        new.rescan_hours = 24;
+        let include = VolumeChange::Choose(VolumeChoice::Include);
+        let all = Changes {
+            config: old.change_to(&new),
+            volumes: vec![("X:".into(), include.clone()), ("Y:".into(), include)],
+        };
+        let volumes = |choices: [VolumeChoice; 2]| -> Vec<Volume> {
+            let volume = |(mount, choice): (&str, _)| Volume {
+                fat: FatVolume {
+                    mounts: vec![mount.into()],
+                    attached: true,
+                    choice,
+                    ..FatVolume::default()
+                },
+                status: None,
+            };
+            [r"X:\", r"Y:\"]
+                .into_iter()
+                .zip(choices)
+                .map(volume)
+                .collect()
+        };
+        use VolumeChoice::{Auto, Include};
+        let before = || Ok((old, volumes([Auto, Auto])));
+        let failed = || Err("cancelled".to_owned());
+        let said = |made, after| all.outcome(made, before(), after);
+        assert_eq!(
+            said(Ok(()), Ok((new, volumes([Include, Include])))),
+            "gozd's index settings were changed"
+        );
+        assert_eq!(
+            said(failed(), before()),
+            "gozd's index settings were not changed: cancelled"
+        );
+        assert_eq!(
+            said(failed(), Ok((old, volumes([Include, Auto])))),
+            "Some of gozd's index settings were changed, but not fat_low_priority, \
+             fat_rescan_hours, Y:: cancelled"
+        );
+        // Only the answer was lost.
+        assert_eq!(
+            said(failed(), Ok((new, volumes([Include, Include])))),
+            "gozd's index settings were changed"
+        );
+        assert_eq!(
+            said(Ok(()), before()),
+            "gozd's index settings were not changed: \
+             gozd kept fat_low_priority, fat_rescan_hours as it was"
+        );
+    }
+
+    /// The pages of one Apply ask once, for all of them, when the last has
+    /// added its changes; a button's change is made by itself.
+    #[test]
+    fn one_apply_is_one_change() {
+        #[derive(Default)]
+        struct Asked(Mutex<Vec<Changes>>);
+        impl IndexSettings for Asked {
+            fn get(&self) -> Result<IndexConfig, String> {
+                Err(String::new())
+            }
+            fn volumes(&self) -> Result<Vec<Volume>, String> {
+                Err(String::new())
+            }
+            fn change(&self, changes: &Changes) -> String {
+                self.0.lock().unwrap().push(changes.clone());
+                "said".into()
+            }
+        }
+        let asked = Asked::default();
+        let of_key = |key| {
+            let old = IndexConfig::default();
+            let mut new = old;
+            new.set(key, !old.get(key));
+            old.change_to(&new)
+        };
+        let (one, two) = (Key::IndexAttributes, Key::SaveFatIndex);
+        let volume = vec![("X:".to_owned(), VolumeChange::Rescan)];
+        std::thread::scope(|scope| {
+            let apply = applying();
+            for changes in [
+                Changes {
+                    config: of_key(one),
+                    ..Changes::default()
+                },
+                Changes {
+                    config: of_key(two),
+                    volumes: volume.clone(),
+                },
+            ] {
+                let batch = add(changes);
+                let asked = &asked;
+                scope.spawn(move || assert_eq!(batch.make(asked), "said"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(asked.0.lock().unwrap().is_empty(), "not whole yet");
+            drop(apply);
+        });
+        let alone = Changes {
+            volumes: volume.clone(),
+            ..Changes::default()
+        };
+        add(alone.clone()).make(&asked);
+        let asked = asked.0.into_inner().unwrap();
+        let mut both = of_key(one);
+        both.on[two.at()] = of_key(two).on[two.at()];
+        let both = Changes {
+            config: both,
+            volumes: volume,
+        };
+        assert_eq!(asked, [both, alone]);
+    }
+
     #[test]
     fn an_old_gozd_says_why() {
         // A gozd that lists no "config" (v0.6.0): the page says why.
         let s: Arc<dyn IndexSettings> = Arc::new(NoConfig);
         assert!(s.get().is_err());
-        assert!(s.set(&IndexChange::default()).is_err());
+        assert!(s.volumes().is_err());
     }
 
     #[test]

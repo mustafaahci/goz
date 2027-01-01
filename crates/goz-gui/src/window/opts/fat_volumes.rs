@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::indexes::{Requests, WM_LOADED, lock, request};
 use crate::dialog::{Class, app_look, fill_last_column, list_custom_draw};
 use crate::format;
-use crate::indexes::{IndexChange, IndexConfig, IndexSettings, Key, Volume};
+use crate::indexes::{Changes, IndexConfig, IndexSettings, Key, Volume};
 use crate::options::{
     LABEL, Page, RESTORE, Rows, checked, combo_value, enable, fill_combo, item, order,
     select_combo, set_check, set_text, text,
@@ -208,24 +208,13 @@ impl FatVolumes {
         }
     }
 
-    /// Makes `change` and each of `volumes`' (its name and what to do), then
-    /// asks gozd again; window `hwnd` is told how it went. False if no thread
-    /// could be had.
-    fn send(&self, change: IndexChange, volumes: Vec<(String, VolumeChange)>, hwnd: HWND) -> bool {
+    /// Has `changes` made, then asks gozd again; window `hwnd` is told how it
+    /// went. False if no thread could be had.
+    fn send(&self, changes: Changes, hwnd: HWND) -> bool {
         let hwnd = hwnd as usize;
+        let batch = crate::indexes::add(changes);
         let work = move |source: &dyn IndexSettings| {
-            let mut said = Ok(String::new());
-            if !change.is_empty() {
-                said = source.set(&change);
-            }
-            for (name, change) in &volumes {
-                if said.is_ok() {
-                    said = source.change_volume(name, change);
-                }
-            }
-            let said = said.unwrap_or_else(|why| {
-                crate::text::fmt("gozd's index settings were not changed: {}", &[&why])
-            });
+            let said = batch.make(source);
             (load(source), said)
         };
         let then = move |said| {
@@ -368,8 +357,10 @@ impl FatVolumes {
     fn act(&self, app: &App, page: HWND, change: VolumeChange) {
         if let Some(volume) = self.selected(page)
             && !self.send(
-                IndexChange::default(),
-                vec![(volume.name(), change)],
+                Changes {
+                    volumes: vec![(volume.name(), change)],
+                    ..Changes::default()
+                },
                 app.hwnd,
             )
         {
@@ -535,7 +526,7 @@ impl Page for FatVolumes {
     }
 
     fn apply(&self, app: &App, page: HWND, problems: &mut Vec<String>) {
-        let (change, volumes) = {
+        let changes = {
             let known = self.known.borrow();
             let Some(known) = known.as_ref() else {
                 return;
@@ -550,13 +541,16 @@ impl Page for FatVolumes {
                 .iter()
                 .filter_map(|v| Some((v.name(), change_of(v, &self.edit_of(v))?)))
                 .collect();
-            (known.config.change_to(&new), volumes)
+            Changes {
+                config: known.config.change_to(&new),
+                volumes,
+            }
         };
-        if change.is_empty() && volumes.is_empty() {
+        if changes.is_empty() {
             return;
         }
         self.refill.set(true);
-        if !self.send(change, volumes, app.hwnd) {
+        if !self.send(changes, app.hwnd) {
             problems.push(crate::text::tr("gozd's index settings could not be changed").into());
         }
     }

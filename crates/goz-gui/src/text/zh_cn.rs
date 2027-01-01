@@ -1976,6 +1976,14 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "gozd 的索引设置已更改",
     ),
     (
+        "Some of gozd's index settings were changed, but not {}: {}",
+        "gozd 的部分索引设置已更改，但未更改 {}：{}",
+    ),
+    (
+        "the folders are too many for one command",
+        "文件夹过多，无法放入一条命令",
+    ),
+    (
         "the administrator prompt was cancelled",
         "管理员提示已被取消",
     ),
