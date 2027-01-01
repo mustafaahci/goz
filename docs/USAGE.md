@@ -139,7 +139,7 @@ goz --volumes resume X:
 goz --volumes forget X:                      # delete the saved index
 ```
 
-`include X:` also takes an `only` back. goz knows a volume by its identity, not by its letter, so a choice holds when the letter changes and does not apply to another disk that gets the letter.
+`goz --changes --volumes exclude X: --config set fat_low_priority=0` makes several changes in one run, in order, and stops at the first that fails. `include X:` also takes an `only` back. goz knows a volume by its identity, not by its letter, so a choice holds when the letter changes and does not apply to another disk that gets the letter.
 
 ### Disks that are not attached
 

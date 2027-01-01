@@ -201,6 +201,9 @@ pub struct EsPlan {
     /// Native `--volumes list` or `--volumes include X:`: read or change which
     /// exFAT and FAT32 volumes are indexed instead of searching.
     pub volumes: Option<VolumesCommand>,
+    /// Native `--changes`: what to change, in this order, instead of
+    /// searching.
+    pub changes: Vec<GozdChange>,
 }
 
 /// What `--config` asks of gozd.
@@ -218,6 +221,16 @@ pub enum VolumesCommand {
     List,
     /// Change one volume (an elevated administrator only).
     Change {
+        volume: String,
+        change: VolumeChange,
+    },
+}
+
+/// One of `--changes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GozdChange {
+    Config(ConfigChange),
+    Volume {
         volume: String,
         change: VolumeChange,
     },
@@ -254,6 +267,7 @@ impl Default for EsPlan {
             offline: false,
             config: None,
             volumes: None,
+            changes: Vec::new(),
         }
     }
 }
@@ -434,6 +448,9 @@ pub(super) enum SwitchAction {
     /// Native `--volumes`: consume `list`, or a change and the volume's name
     /// (and for `only` every later token, a folder each).
     Volumes,
+    /// Native `--changes`: consume every later token, as `--config set` and
+    /// `--volumes` changes.
+    Changes,
     /// A help switch: stop parsing and print that screen.
     Help(HelpScreen),
     /// A version switch: stop parsing and print goz's version.
@@ -455,6 +472,7 @@ impl SwitchAction {
             SwitchAction::SearchParam => Some("TEXT"),
             SwitchAction::Config => Some("get|set"),
             SwitchAction::Volumes => Some("list|CHANGE"),
+            SwitchAction::Changes => Some("CHANGE..."),
             SwitchAction::Format(_)
             | SwitchAction::Column(_)
             | SwitchAction::SortFixed(..)
@@ -1029,6 +1047,13 @@ pub(super) const SWITCHES: &[Switch] = &[
                or forget X: changes one, and only X: FOLDER ... indexes just those, from an \
                elevated prompt (see USAGE.md)",
     },
+    Switch {
+        spelling: names(&[], &["changes"], SwitchAction::Changes),
+        group: Group::Other,
+        quick: false,
+        help: "Make several changes, each --config set ... or --volumes CHANGE ..., in order \
+               until one fails, from an elevated prompt",
+    },
     row(
         &["argv"],
         Group::Other,
@@ -1142,6 +1167,9 @@ pub(super) const SORT_KEYS: &[SortKeyRow] = &[
     },
 ];
 
+/// The switches whose changes `--changes` takes.
+const CHANGES: [&str; 2] = ["--config", "--volumes"];
+
 /// Where a command line's tokens come from, read as the switch before them
 /// asks: es reads search text and a switch's parameter by different rules.
 trait Tokens {
@@ -1150,6 +1178,9 @@ trait Tokens {
     fn next_token(&mut self) -> Result<Option<String>, EsFatal>;
     /// The next token as a switch's parameter, or `None` at the end.
     fn next_param(&mut self) -> Option<String>;
+    /// Whether `--config` or `--volumes` comes next, not in quotes where
+    /// those can be told.
+    fn at_change(&mut self) -> bool;
     /// Everything left, as it is.
     fn rest(&mut self) -> String;
     /// `-argv`: how to read the search text from here on.
@@ -1186,6 +1217,11 @@ impl Tokens for ArgTokens<'_> {
             return Some(value);
         }
         self.args.next().cloned()
+    }
+
+    fn at_change(&mut self) -> bool {
+        let next = self.args.as_slice().first();
+        next.is_some_and(|a| CHANGES.contains(&a.as_str()))
     }
 
     fn rest(&mut self) -> String {
@@ -1304,6 +1340,12 @@ impl Tokens for LineTokens<'_> {
         }
         self.rest = &line[at..];
         Some(param)
+    }
+
+    fn at_change(&mut self) -> bool {
+        self.skip_space();
+        let end = self.rest.find(|c: char| c.is_ascii_whitespace());
+        CHANGES.contains(&&self.rest[..end.unwrap_or(self.rest.len())])
     }
 
     fn rest(&mut self) -> String {
@@ -1673,8 +1715,9 @@ fn apply_switch(
         SwitchAction::MatchCase(on) => plan.match_case = on,
         SwitchAction::MatchPath(on) => pending.match_path = on,
         SwitchAction::Filter(filter) => pending.filters.push(filter.to_string()),
-        SwitchAction::Config => plan.config = Some(take_config(tokens, token)?),
-        SwitchAction::Volumes => plan.volumes = Some(take_volumes(tokens, token)?),
+        SwitchAction::Config => plan.config = Some(take_config(tokens, token, false)?),
+        SwitchAction::Volumes => plan.volumes = Some(take_volumes(tokens, token, false)?),
+        SwitchAction::Changes => plan.changes = take_changes(tokens, token)?,
         SwitchAction::SearchParam => pending.terms.push(take_param(tokens, token)?),
         SwitchAction::SearchRest => {
             let rest = tokens.rest();
@@ -1756,15 +1799,22 @@ fn match_sort_form(input: &str, base: &str, key: SortKey) -> Option<(SortKey, Op
 }
 
 /// `--config`'s parameter: `get`, or `set` and every later token as
-/// `KEY=0|1` (Everything's option names; `KEY=on|off|true|false` too).
-fn take_config(tokens: &mut impl Tokens, token: &str) -> Result<ConfigCommand, EsFatal> {
+/// `KEY=0|1` (Everything's option names; `KEY=on|off|true|false` too), up to
+/// the next change if it is `one_of` several.
+fn take_config(
+    tokens: &mut impl Tokens,
+    token: &str,
+    one_of: bool,
+) -> Result<ConfigCommand, EsFatal> {
     let what = take_param(tokens, token)?;
     match what.as_str() {
         "get" => Ok(ConfigCommand::Get),
         "set" => {
             let mut change = ConfigChange::default();
             let mut any = false;
-            while let Some(pair) = tokens.next_token()? {
+            while !(one_of && tokens.at_change())
+                && let Some(pair) = tokens.next_token()?
+            {
                 let bad = || {
                     let keys = CONFIG_KEYS.join(", ");
                     EsFatal::bad_param(token, &pair, &format!("KEY=0|1 with KEY one of {keys}"))
@@ -1796,7 +1846,12 @@ fn take_config(tokens: &mut impl Tokens, token: &str) -> Result<ConfigCommand, E
 }
 
 /// `--volumes`'s parameter: `list`, or a change and the volume it is of.
-fn take_volumes(tokens: &mut impl Tokens, token: &str) -> Result<VolumesCommand, EsFatal> {
+/// The folders of one change end at the next if it is `one_of` several.
+fn take_volumes(
+    tokens: &mut impl Tokens,
+    token: &str,
+    one_of: bool,
+) -> Result<VolumesCommand, EsFatal> {
     let what = take_param(tokens, token)?;
     let change = match what.as_str() {
         "list" => return Ok(VolumesCommand::List),
@@ -1809,9 +1864,16 @@ fn take_volumes(tokens: &mut impl Tokens, token: &str) -> Result<VolumesCommand,
         "forget" => VolumeChange::Forget,
         "only" => {
             let volume = take_param(tokens, token)?;
-            let mut folders = vec![take_param(tokens, token)?];
             // Parameters, not search text, which would keep its quotes.
-            folders.extend(std::iter::from_fn(|| tokens.next_param()));
+            let mut folders = Vec::new();
+            while !(one_of && tokens.at_change())
+                && let Some(folder) = tokens.next_param()
+            {
+                folders.push(folder);
+            }
+            if folders.is_empty() {
+                return Err(EsFatal::missing_param(token));
+            }
             let change = VolumeChange::Only(folders);
             return Ok(VolumesCommand::Change { volume, change });
         }
@@ -1824,6 +1886,33 @@ fn take_volumes(tokens: &mut impl Tokens, token: &str) -> Result<VolumesCommand,
         volume: take_param(tokens, token)?,
         change,
     })
+}
+
+/// `--changes`'s parameters: `--config set` and `--volumes` changes to the
+/// end of the line.
+fn take_changes(tokens: &mut impl Tokens, token: &str) -> Result<Vec<GozdChange>, EsFatal> {
+    let mut changes = Vec::new();
+    while let Some(next) = tokens.next_token()? {
+        let change = match next.as_str() {
+            "--config" => match take_config(tokens, &next, true)? {
+                ConfigCommand::Set(change) => Some(GozdChange::Config(change)),
+                ConfigCommand::Get => None,
+            },
+            "--volumes" => match take_volumes(tokens, &next, true)? {
+                VolumesCommand::Change { volume, change } => {
+                    Some(GozdChange::Volume { volume, change })
+                }
+                VolumesCommand::List => None,
+            },
+            _ => None,
+        };
+        let want = "--config set or --volumes with a change";
+        changes.push(change.ok_or_else(|| EsFatal::bad_param(token, &next, want))?);
+    }
+    if changes.is_empty() {
+        return Err(EsFatal::missing_param(token));
+    }
+    Ok(changes)
 }
 
 /// es switch-name comparison (`es_check_param`): case-sensitive, and every
@@ -2698,6 +2787,57 @@ mod tests {
             &["--volumes", "toggle", "X:"],
             &["--volumes", "include"],
             &["--volumes", "only", "X:"],
+        ] {
+            assert_eq!(fatal(bad).exit_code, 4, "{bad:?}");
+        }
+    }
+
+    /// `--changes` takes several changes, each up to the next one's switch; in
+    /// quotes that is a folder's name.
+    #[test]
+    fn several_changes_are_read_in_order() {
+        let line = r#"goz -argv --changes --volumes only "X:" "a b" "--config" --config set fast_size_sort=0 fat_rescan_hours=0 --volumes exclude "Y:""#;
+        let Ok(Command::Run(typed)) = parse_command_line(line) else {
+            panic!("refused");
+        };
+        let volume = |volume: &str, change| GozdChange::Volume {
+            volume: volume.into(),
+            change,
+        };
+        let only =
+            |folders: &[&str]| VolumeChange::Only(folders.iter().map(|&f| f.to_owned()).collect());
+        let config = GozdChange::Config(ConfigChange {
+            fast_size_sort: Some(false),
+            fat_rescan_hours: Some(0),
+            ..ConfigChange::default()
+        });
+        let exclude = VolumeChange::Choose(VolumeChoice::Exclude);
+        assert_eq!(
+            typed.changes,
+            [
+                volume("X:", only(&["a b", "--config"])),
+                config.clone(),
+                volume("Y:", exclude)
+            ]
+        );
+        let split = [
+            "--changes",
+            "--volumes",
+            "only",
+            "X:",
+            "a",
+            "--config",
+            "set",
+        ];
+        let split = [&split[..], &["fast_size_sort=0", "fat_rescan_hours=0"]].concat();
+        assert_eq!(plan(&split).changes, [volume("X:", only(&["a"])), config]);
+        for bad in [
+            &["--changes"][..],
+            &["--changes", "x"],
+            &["--changes", "--config", "get"],
+            &["--changes", "--volumes", "list"],
+            &["--changes", "--config", "set", "--volumes", "include", "X:"],
+            &["--changes", "--volumes", "only", "X:", "--config", "set"],
         ] {
             assert_eq!(fatal(bad).exit_code, 4, "{bad:?}");
         }

@@ -545,6 +545,7 @@ mod tests {
             for usage in usages_in(title) {
                 for form in usage.split(", ") {
                     let mut tokens: Vec<&str> = form.split(' ').collect();
+                    let mut more: &[&str] = &[];
                     if let Some(param) = tokens.get_mut(1) {
                         *param = match *param {
                             "N" => "5",
@@ -556,13 +557,17 @@ mod tests {
                             "TEXT" => "text",
                             "get|set" => "get",
                             "list|CHANGE" => "list",
+                            "CHANGE..." => {
+                                more = &["forget", "X:"];
+                                "--volumes"
+                            }
                             other => panic!("{form}: no sample value for {other}"),
                         };
                     }
                     if tokens[0] == "-sort-KEY" {
                         continue; // expanded by listed_switches below
                     }
-                    match parse_argv(&argv(&tokens)) {
+                    match parse_argv(&argv(&[&tokens[..], more].concat())) {
                         Ok(Command::Run(plan)) => {
                             assert!(holds_no_search_text(&plan.query), "{form}: {}", plan.query);
                         }

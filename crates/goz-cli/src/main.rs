@@ -120,7 +120,7 @@ mod win {
     use super::client::{Client, ClientError};
     use super::timing::Timing;
     use goz_core::escompat::{
-        ConfigCommand, EsPlan, Exit, OutputFormat, VERSION_LINE, VolumesCommand,
+        ConfigCommand, EsPlan, Exit, GozdChange, OutputFormat, VERSION_LINE, VolumesCommand,
     };
     use goz_core::output::{
         CsvOptions, DigitGrouping, Format, ListKind, ListOptions, PlainOptions, ResultWriter,
@@ -172,7 +172,8 @@ mod win {
         // gozd judges a change of its options by the token the connection
         // carries, so that one connection shows it.
         let identify = matches!(plan.config, Some(ConfigCommand::Set(_)))
-            || matches!(plan.volumes, Some(VolumesCommand::Change { .. }));
+            || matches!(plan.volumes, Some(VolumesCommand::Change { .. }))
+            || !plan.changes.is_empty();
         let mut connection = match Client::connect(plan.insecure_no_server_check, identify) {
             Ok(c) => c,
             Err(ClientError::Unreachable) => {
@@ -209,6 +210,9 @@ mod win {
         if let Some(command) = plan.volumes {
             require(&mut connection, feature::CHOOSE_VOLUMES, "--volumes")?;
             return volumes(&mut connection, command);
+        }
+        if !plan.changes.is_empty() {
+            return changes(&mut connection, plan.changes);
         }
 
         let query = build_query(&plan);
@@ -628,6 +632,26 @@ mod win {
             }
             Err(error) => Err(request_failed(error)),
         }
+    }
+
+    /// `--changes`: makes each in turn, and stops at the first that fails.
+    fn changes(connection: &mut Client, changes: Vec<GozdChange>) -> Result<ExitCode, ExitCode> {
+        let of_volume = |c: &GozdChange| matches!(c, GozdChange::Volume { .. });
+        if !changes.iter().all(of_volume) {
+            require(connection, feature::CONFIG, "--config")?;
+        }
+        if changes.iter().any(of_volume) {
+            require(connection, feature::CHOOSE_VOLUMES, "--volumes")?;
+        }
+        for change in changes {
+            match change {
+                GozdChange::Config(change) => config(connection, ConfigCommand::Set(change))?,
+                GozdChange::Volume { volume, change } => {
+                    volumes(connection, VolumesCommand::Change { volume, change })?
+                }
+            };
+        }
+        Ok(ExitCode::SUCCESS)
     }
 
     /// Resolves a `-path` value against the CWD without touching the filesystem, so
