@@ -146,6 +146,11 @@ pub(crate) fn follow_selection(config: &ConfigStore, store: &Store) {
 fn folders_of(vol: &VolumeInfo, given: &[String]) -> Result<Vec<String>, Refusal> {
     let mut folders = Vec::new();
     for path in given {
+        // Not the root: an empty name would widen the choice to everything.
+        if path.trim().is_empty() {
+            let message = format!("\"{path}\" is not a folder of this volume");
+            return Err((ProtoError::BadQuery, message));
+        }
         let plain = path.replace('/', r"\");
         let roots = vol.mounts.iter().chain([&vol.guid_path]);
         let below = roots
@@ -308,8 +313,8 @@ mod tests {
             assert_eq!(volume.only, want);
         }
         only(&["b"]);
-        for bad in [r"Y:\b", r"a\..\b", r"a\\b", "a*", r"\\server\x:y"] {
-            assert!(matches!(only(&[bad]), Response::Error { .. }), "{bad}");
+        for bad in [r"Y:\b", r"a\..\b", r"a\\b", "a*", r"\\server\x:y", "", " "] {
+            assert!(matches!(only(&["b", bad]), Response::Error { .. }), "{bad}");
         }
         assert_eq!(shown(all.list())[0].only, ["b"]);
         all.change("X:", VolumeChange::Choose(VolumeChoice::Include));
