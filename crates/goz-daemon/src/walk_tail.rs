@@ -270,7 +270,11 @@ fn load(
 /// old as the file, so the volume is not live.
 fn serve(state: &VolumeState, loaded: Loaded) -> u64 {
     let scanned_ft = loaded.header.scanned_ft;
-    state.walk.lock().scanned_ft = (scanned_ft != 0).then_some(scanned_ft);
+    {
+        let mut walk = state.walk.lock();
+        walk.scanned_ft = (scanned_ft != 0).then_some(scanned_ft);
+        walk.saved_ft = Some(loaded.header.saved_ft);
+    }
     tail::install_index(state, loaded.index, false, None, VolumePhase::Rescanning);
     let generation = state.index.read().generation();
     state.saved_generation.store(generation, Ordering::Release);
@@ -374,7 +378,9 @@ impl WalkTail<'_> {
         }
         self.reading_all = Some(Instant::now());
         // No date recently changed: what is already there did not just change.
-        while !self.stopping() && self.step(&mut index, 0)?.is_some() {}
+        while !self.stopping() && self.step(&mut index, 0)?.is_some() {
+            self.publish_status();
+        }
         if self.stopping() {
             return Ok(false);
         }
@@ -495,6 +501,7 @@ impl WalkTail<'_> {
             self.state
                 .saved_generation
                 .store(u64::MAX, Ordering::Release);
+            self.state.walk.lock().saved_ft = None;
         }
         (place.wanted() && saved_index::is_unsaved(self.state)).then(|| place.clone())
     }
@@ -840,12 +847,9 @@ impl WalkTail<'_> {
     }
 
     fn publish_status(&self) {
-        // Until there is an index the volume is `Bootstrapping`.
-        if !self.state.indexed.load(Ordering::Acquire) {
-            return;
-        }
         let phase = self.phase();
-        if *self.state.phase.read() != phase {
+        // Until there is an index the volume is `Bootstrapping`.
+        if self.state.indexed.load(Ordering::Acquire) && *self.state.phase.read() != phase {
             tracing::debug!(volume = %self.state.mount_prefix(), ?phase, "phase changed");
             *self.state.phase.write() = phase;
         }
@@ -853,6 +857,11 @@ impl WalkTail<'_> {
         walk.changes_lost = self.losses.count;
         walk.pending_folders = self.sync.pending_folders() as u64;
         walk.unread_folders = self.sync.unread_folders() as u64;
+        let (read, of) = match self.reading_all {
+            Some(_) => self.sync.progress(),
+            None => (0, 0),
+        };
+        (walk.read_folders, walk.of_folders) = (read as u64, of as u64);
     }
 }
 
@@ -1231,13 +1240,18 @@ mod tests {
         let mut tail = tail_of(&v, &stop, &pulse, WATCH_BUFFER);
         tail.sync = TreeSync::resume(&v.state.index.read(), 1, next_id, TIMING, 0);
         tail.reading_all = Some(Instant::now());
-        assert_eq!(tail.phase(), VolumePhase::Rescanning);
+        tail.publish_status();
+        assert_eq!(v.phase(), VolumePhase::Rescanning);
+        let walk = *v.state.walk.lock();
+        assert_eq!((walk.read_folders, walk.of_folders), (0, 3));
+        assert!(walk.saved_ft.is_some());
         drop(tail);
 
         v.state = Volume::found(&v.state.guid);
         v.start(|| Columns::NONE);
         v.settle();
         assert_eq!(v.saved_files().len(), 1);
+        assert_eq!(v.state.walk.lock().of_folders, 0);
     }
 
     /// Nothing is written for a volume that did not change, and a file that is

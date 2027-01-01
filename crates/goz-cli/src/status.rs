@@ -41,16 +41,24 @@ fn volume(out: &mut String, v: &VolumeStatus) {
         let _ = writeln!(out, "           journal max {} MiB", bytes / (1024 * 1024));
     }
     if let Some(w) = &v.walk {
-        let read = match w.scanned_ft {
-            Some(_) => format!("every folder read in {:.1} s", w.scan_ms as f64 / 1e3),
-            None => "reading every folder".to_string(),
+        let read = match (w.of_folders, w.scanned_ft) {
+            (0, Some(_)) => format!(
+                "every folder read in {:.1} s, then followed by change notifications",
+                w.scan_ms as f64 / 1e3
+            ),
+            (0, None) => "reading every folder".to_string(),
+            // The first read does not know how many there are.
+            (of, None) => format!(
+                "reading every folder: {} read, {of} found so far",
+                w.read_folders
+            ),
+            (of, Some(_)) => format!(
+                "reading every folder again: {} of {of}; results are as it was before",
+                w.read_folders
+            ),
         };
-        let _ = writeln!(
-            out,
-            "           {}: {read}, then followed by change notifications",
-            v.filesystem
-        );
-        if w.pending_folders > 0 {
+        let _ = writeln!(out, "           {}: {read}", v.filesystem);
+        if w.pending_folders > 0 && w.of_folders == 0 {
             let _ = writeln!(
                 out,
                 "           {} folder(s) waiting to be read",
@@ -234,6 +242,14 @@ mod tests {
             ),
             "{quiet}"
         );
+        (walk.read_folders, walk.of_folders) = (7, 40);
+        let again = walked(walk);
+        assert!(again.contains("again: 7 of 40"), "{again}");
+        walk.scanned_ft = None;
+        let first = walked(walk);
+        assert!(first.contains("7 read, 40 found so far"), "{first}");
+        (walk.read_folders, walk.of_folders) = (0, 0);
+        walk.scanned_ft = Some(1);
         (walk.pending_folders, walk.changes_lost) = (3, 2);
         walk.unread_folders = 1;
         let busy = walked(walk);

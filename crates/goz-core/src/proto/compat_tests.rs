@@ -396,6 +396,7 @@ fn every_new_frame_round_trips() {
         feature::INDEXED_ATTRIBUTES,
         feature::INDEXED_RECENT_CHANGES,
         feature::FAT_VOLUMES,
+        feature::SAVED_VOLUMES,
         feature::CONFIG,
     ]
     .map(String::from)

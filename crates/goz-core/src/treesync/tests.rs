@@ -621,6 +621,27 @@ fn a_sync_goes_on_with_the_index_of_another() {
     assert_eq!(r.id("docs\\deep"), kept);
 }
 
+/// The first read counts what it finds, a later one knows how many there are;
+/// a folder found, or gone, on the way changes neither end of it.
+#[test]
+fn progress_counts_every_folder_once() {
+    let (mut r, [docs, deep, ..]) = Run::sample(Style::Fat);
+    assert_eq!(r.sync.progress(), (4, 4));
+    r.fs.create(docs, "found", true);
+    r.fs.delete(deep);
+    r.fs.events.clear();
+    r.sync.resync(&r.index, r.now);
+    let mut last = r.sync.progress();
+    assert_eq!(last, (0, 4));
+    while !r.sync.is_built() {
+        r.turn(usize::MAX, |_, _| {});
+        let now = r.sync.progress();
+        assert!(now.0 > last.0 && now.0 <= now.1, "{last:?} then {now:?}");
+        last = now;
+    }
+    assert_eq!(last, (5, 5));
+}
+
 /// Reading another folder says nothing about the one that could not be read.
 #[test]
 fn a_folder_that_was_not_read_is_counted_until_it_is() {

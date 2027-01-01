@@ -116,6 +116,9 @@ pub mod feature {
     /// The option `index_fat_volumes` is understood, and `VolumeStatus` says
     /// how a volume is followed.
     pub const FAT_VOLUMES: &str = "volumes:fat";
+    /// The option `save_fat_index` is understood, and `WalkInfo` says how far
+    /// a read of every folder is and when the index was saved.
+    pub const SAVED_VOLUMES: &str = "volumes:saved";
     /// `Request::GetConfig` and `Request::SetConfig` are understood.
     pub const CONFIG: &str = "config";
 }
@@ -581,6 +584,13 @@ pub struct WalkInfo {
     /// How often changes came faster than Windows keeps them. Each time every
     /// folder is read again, and the volume is not live until then.
     pub changes_lost: u64,
+    /// While every folder is being read: how many are done, of how many known.
+    /// The first read finds them as it goes. Both 0 at any other time.
+    pub read_folders: u64,
+    pub of_folders: u64,
+    /// When the index was last saved to a file, a FILETIME; `None` when it is
+    /// in none.
+    pub saved_ft: Option<i64>,
 }
 
 /// One optional column of a volume's index.
@@ -950,6 +960,9 @@ mod tests {
                     pending_folders: 4,
                     unread_folders: 2,
                     changes_lost: 5,
+                    read_folders: 5,
+                    of_folders: 9,
+                    saved_ft: Some(8),
                 }),
             })
             .collect();

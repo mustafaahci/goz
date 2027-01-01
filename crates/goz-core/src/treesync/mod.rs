@@ -133,6 +133,8 @@ pub struct TreeSync {
     /// Folders added and not read yet, the oldest first. The last is read
     /// next, so a tree is walked down before across and the list stays short.
     fresh: Vec<(Frn, u64)>,
+    /// How many were ever in `fresh` since the read of every folder began.
+    found: usize,
     reading: Option<Reading>,
     /// The old name of a rename whose new name is in the next buffer.
     renamed_old: Option<(Vec<u8>, u64)>,
@@ -152,6 +154,7 @@ impl TreeSync {
             next_id: WALK_ROOT_FRN.0 + 1,
             waiting: Waiting::default(),
             fresh: vec![(WALK_ROOT_FRN, now)],
+            found: 1,
             reading: None,
             renamed_old: None,
             failed_in_a_row: 0,
@@ -190,6 +193,7 @@ impl TreeSync {
         // From the root down, as the first build reads them.
         self.fresh = index.folders().map(|f| (f, now)).collect();
         self.fresh.reverse();
+        self.found = self.fresh.len();
     }
 
     /// Takes one buffer of changes, in order.
@@ -303,6 +307,7 @@ impl TreeSync {
                 let out = index
                     .reconcile_listing(reading.folder, &entries, now_ft, &mut mint)
                     .unwrap_or_default();
+                self.found += out.new_folders.len();
                 self.fresh
                     .extend(out.new_folders.iter().rev().map(|&f| (f, now)));
                 if out.removed > 0 {
@@ -330,6 +335,13 @@ impl TreeSync {
     /// done, though changes made meanwhile may still wait.
     pub fn is_built(&self) -> bool {
         self.fresh.is_empty() && !self.reading.as_ref().is_some_and(|r| r.fresh)
+    }
+
+    /// How far the read of every folder is: how many are done, of how many
+    /// known. A first build finds them as it goes.
+    pub fn progress(&self) -> (usize, usize) {
+        let left = self.fresh.len() + usize::from(self.reading.as_ref().is_some_and(|r| r.fresh));
+        (self.found.saturating_sub(left), self.found)
     }
 
     /// How long the oldest change or unread folder has waited, `None` when the

@@ -285,11 +285,12 @@ impl Place {
             }
             goz_winfs::private_folder(dir)?;
         }
+        let saved_ft = now_filetime();
         let header = SavedHeader {
             volume: self.identity.clone(),
             label: state.label.clone(),
             mounts: state.mounts.clone(),
-            saved_ft: now_filetime(),
+            saved_ft,
             scanned_ft: state.walk.lock().scanned_ft.unwrap_or_default(),
             ..SavedHeader::default()
         };
@@ -316,6 +317,7 @@ impl Place {
         }
         file.commit()?;
         state.saved_generation.store(generation, Ordering::Release);
+        state.walk.lock().saved_ft = Some(saved_ft);
         tracing::info!(
             volume = %state.mount_prefix(),
             bytes,
