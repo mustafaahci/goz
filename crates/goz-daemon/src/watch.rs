@@ -112,17 +112,21 @@ fn watched(v: &VolumeState, names: Option<&[String]>) -> bool {
     })
 }
 
-/// The watched volumes now: GUID path → (mount, generation published).
+/// The watched volumes now: GUID path → (mount, generation published). One
+/// that is not attached has a name of its own, for a card with the GUID of
+/// another.
 fn snapshot(registry: &VolumeRegistry, names: Option<&[String]>) -> HashMap<String, (String, u64)> {
-    registry
-        .current()
+    let (indexed, offline) = (registry.current(), registry.offline());
+    indexed
         .iter()
+        .chain(offline.iter())
         .filter(|v| watched(v, names))
         .map(|v| {
-            (
-                v.guid.clone(),
-                (v.mount_prefix().to_string(), v.published()),
-            )
+            let name = match v.detached {
+                true => format!("{} {:08x}", v.guid, v.serial),
+                false => v.guid.clone(),
+            };
+            (name, (v.mount_prefix().to_string(), v.published()))
         })
         .collect()
 }

@@ -11,7 +11,7 @@
 //! `more` is the one field whose meaning differs from the wire's: there it
 //! says another page follows, here that `-n` left matches out.
 
-use crate::proto::{QueryResults, ResultItem};
+use crate::proto::{OfflineVolume, QueryResults, ResultItem};
 
 /// Where the `--json` object stands between pages.
 #[derive(Debug, Default)]
@@ -32,6 +32,8 @@ pub(super) struct Json {
     generation: u64,
     /// The first page's, as `total`; every page repeats it.
     total_size: Option<u64>,
+    /// The first page's, as `total`.
+    offline: Vec<OfflineVolume>,
     /// Reused for each item's pretty print.
     scratch: Vec<u8>,
 }
@@ -50,6 +52,7 @@ impl Json {
         if !self.started {
             self.total = page.total;
             self.total_size = page.total_size;
+            self.offline.clone_from(&page.offline);
             self.head(out);
         }
         self.volumes_incomplete |= page.volumes_incomplete;
@@ -83,6 +86,11 @@ impl Json {
         if let Some(size) = self.total_size {
             out.extend_from_slice(format!(",\n  \"total_size\": {size}").as_bytes());
         }
+        if !self.offline.is_empty() {
+            out.extend_from_slice(b",\n  \"offline\": ");
+            let volumes = pretty(&mut self.scratch, &self.offline);
+            indent(volumes, b"\n  ", out);
+        }
         out.extend_from_slice(b"\n}\n");
     }
 
@@ -96,16 +104,23 @@ impl Json {
     fn item(&mut self, item: &ResultItem, out: &mut Vec<u8>) {
         out.extend_from_slice(if self.any_item { b",\n    " } else { b"\n    " });
         self.any_item = true;
-        self.scratch.clear();
-        serde_json::to_writer_pretty(&mut self.scratch, item)
-            .expect("ResultItem JSON serialization is infallible");
-        let mut lines = self.scratch.split(|&b| b == b'\n');
-        if let Some(first) = lines.next() {
-            out.extend_from_slice(first);
+        indent(pretty(&mut self.scratch, item), b"\n    ", out);
+    }
+}
+
+fn pretty<'a>(scratch: &'a mut Vec<u8>, value: &impl serde::Serialize) -> &'a [u8] {
+    scratch.clear();
+    serde_json::to_writer_pretty(&mut *scratch, value)
+        .expect("serializing names and numbers is infallible");
+    scratch
+}
+
+/// Appends `json`, each of its line ends as `line_end`.
+fn indent(json: &[u8], line_end: &[u8], out: &mut Vec<u8>) {
+    for (i, line) in json.split(|&b| b == b'\n').enumerate() {
+        if i > 0 {
+            out.extend_from_slice(line_end);
         }
-        for line in lines {
-            out.extend_from_slice(b"\n    ");
-            out.extend_from_slice(line);
-        }
+        out.extend_from_slice(line);
     }
 }

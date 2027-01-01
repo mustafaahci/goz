@@ -10,7 +10,7 @@ use super::csv::{CsvOptions, write_csv_preamble, write_csv_row};
 use super::json::Json;
 use super::list::{List, ListOptions};
 use super::plain::{PlainOptions, write_plain_row};
-use crate::proto::QueryResults;
+use crate::proto::{OfflineVolume, QueryResults};
 use crate::types::EsColumn;
 
 /// What the output is.
@@ -135,6 +135,10 @@ fn each_row(
             atime: atime.as_deref(),
             rtime: rtime.as_deref(),
             attrib: item.attrib,
+            offline: item
+                .offline
+                .and_then(|v| page.offline.get(usize::from(v)))
+                .map(OfflineVolume::name),
         });
     }
 }
@@ -166,6 +170,7 @@ mod tests {
             metadata_pending: false,
             generation: 0,
             total_size: None,
+            offline: Vec::new(),
         }
     }
 
@@ -257,6 +262,7 @@ mod tests {
                         metadata_pending,
                         generation,
                         total_size,
+                        offline: Vec::new(),
                     }
                 },
             )
@@ -392,6 +398,33 @@ mod tests {
             let object = json(limit, &[page(total, Vec::new(), false)]);
             assert_eq!(object["more"], more, "total {total}, limit {limit:?}");
         }
+    }
+
+    /// A row on a volume that is not attached says so where it can be said:
+    /// before the path, and in `--json`, which names the volumes at its end.
+    #[test]
+    fn rows_not_attached_are_marked() {
+        let mut page = page(1, vec![item(r"X:\a", None, None, false)], false);
+        page.items[0].offline = Some(0);
+        page.offline = vec![OfflineVolume {
+            label: "Photos".into(),
+            ..OfflineVolume::default()
+        }];
+        let object = json(None, std::slice::from_ref(&page));
+        assert_eq!(object["items"][0]["offline"], 0);
+        assert_eq!(object["offline"][0]["label"], "Photos");
+
+        let plain = Format::Plain(PlainOptions::default());
+        let mut out = Vec::new();
+        ResultWriter::new(plain, |_| String::new()).page(&page, &mut out);
+        assert_eq!(out, b"[not attached: Photos] X:\\a\n");
+        let mut pretty = serde_json::to_vec_pretty(&page).unwrap();
+        pretty.push(b'\n');
+        let mut writer = ResultWriter::new(Format::Json { limit: None }, |_| String::new());
+        out.clear();
+        writer.page(&page, &mut out);
+        writer.finish(&mut out);
+        assert_eq!(out, pretty);
     }
 
     /// Rows the daemon drops while paging, a file deleted since the scan or

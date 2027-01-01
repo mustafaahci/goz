@@ -124,6 +124,7 @@ pub(super) fn query_request(query: String, ask: &Ask, features: &[String]) -> Re
         want_atime: want.atime,
         want_attrib: want.attrib,
         want_rtime: want.rtime,
+        include_offline: false,
     })
 }
 

@@ -301,6 +301,7 @@ pub(crate) fn run(
             metadata_pending: false,
             generation: 0,
             total_size: None,
+            offline: Vec::new(),
         });
     }
     let total = matches.len() as u64;
@@ -358,6 +359,7 @@ fn results(total: u64, items: Vec<ResultItem>, more: bool, pending: bool) -> Que
         metadata_pending: pending,
         generation: 0,
         total_size: None,
+        offline: Vec::new(),
     }
 }
 

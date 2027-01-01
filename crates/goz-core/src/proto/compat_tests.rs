@@ -471,6 +471,7 @@ fn every_new_frame_round_trips() {
         metadata_pending: false,
         generation: 0,
         total_size: None,
+        offline: Vec::new(),
     }));
 }
 
@@ -486,6 +487,7 @@ fn every_iflags_bit_round_trips() {
                 rtime: (mask & 2 != 0).then_some(133_000_000_000_000_000),
                 attrib: (mask & 4 != 0).then_some(0x0040_0027),
                 atime: (mask & 8 != 0).then_some(i64::MAX),
+                offline: None,
             };
             let item = ResultItem {
                 path: "C:\\d\u{e9}j\u{e0}".into(),
@@ -526,6 +528,7 @@ fn every_iflags_bit_round_trips() {
                 total_size: Some(14),
                 volumes_incomplete: false,
                 metadata_pending: false,
+                offline: Vec::new(),
             };
             let mut payload = Vec::new();
             encode_results_payload(&page, &mut payload);

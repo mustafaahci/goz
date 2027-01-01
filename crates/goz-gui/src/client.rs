@@ -1459,6 +1459,7 @@ mod tests {
             metadata_pending: false,
             generation: 0,
             total_size: None,
+            offline: Vec::new(),
         });
         assert_eq!(probe_verdict(&answered), Some(true));
         let refused = Response::Error {

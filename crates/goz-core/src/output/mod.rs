@@ -51,6 +51,9 @@ pub struct Row<'a> {
     pub rtime: Option<&'a str>,
     /// `FILE_ATTRIBUTE_*` bits; `None` → empty field.
     pub attrib: Option<u32>,
+    /// The name of the volume it is on when that is not attached. Only the
+    /// plain listing says so.
+    pub offline: Option<&'a str>,
 }
 
 /// Everything's attribute letters, each with its `FILE_ATTRIBUTE_*` bit, in

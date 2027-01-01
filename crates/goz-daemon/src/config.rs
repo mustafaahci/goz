@@ -68,6 +68,8 @@ pub(crate) struct Selection {
     pub fixed: bool,
     pub removable: bool,
     pub chosen: Vec<Chosen>,
+    /// Whether they stay searchable while not attached.
+    pub offline: bool,
 }
 
 impl Selection {
@@ -113,6 +115,7 @@ impl ConfigStore {
             fixed: now.config.index_fat_volumes,
             removable: now.config.auto_include_removable_fat_volumes,
             chosen: now.chosen.clone(),
+            offline: now.config.search_offline_fat_volumes && now.config.save_fat_index,
         }
     }
 

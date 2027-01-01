@@ -243,6 +243,7 @@ mod tests {
             metadata_pending: false,
             generation: n,
             total_size: None,
+            offline: Vec::new(),
         }))
     }
 

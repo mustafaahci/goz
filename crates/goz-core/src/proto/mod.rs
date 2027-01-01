@@ -19,7 +19,7 @@ mod compat_tests;
 
 pub use binary::{
     ItemColumns, RESP_TAG_JSON, RESP_TAG_RESULTS, decode_results_payload, encode_results_payload,
-    patch_results_header, push_item, push_item_with, push_results_header,
+    patch_results_header, push_item, push_item_with, push_offline, push_results_header,
 };
 pub use frame::{
     FrameDecoder, FrameError, RespFrameError, decode_request, decode_response,
@@ -27,7 +27,8 @@ pub use frame::{
 };
 pub use types::{
     CONFIG_KEYS, ColumnStatus, ConfigChange, DaemonStatus, FatVolume, IndexConfig,
-    MAX_CLIENT_FRAME, MAX_SERVER_FRAME, MemPair, PAGE_ROWS, PIPE_NAME, PROTO_VERSION, ProtoError,
-    QueryRequest, QueryResults, RESCAN_HOURS_KEY, Request, Response, ResultItem, SERVICE_NAME,
-    VolumeChange, VolumeChoice, VolumeGen, VolumeMemory, VolumeStatus, WalkInfo, feature,
+    MAX_CLIENT_FRAME, MAX_SERVER_FRAME, MemPair, OfflineVolume, PAGE_ROWS, PIPE_NAME,
+    PROTO_VERSION, ProtoError, QueryRequest, QueryResults, RESCAN_HOURS_KEY, Request, Response,
+    ResultItem, SERVICE_NAME, VolumeChange, VolumeChoice, VolumeGen, VolumeMemory, VolumeStatus,
+    WalkInfo, feature,
 };

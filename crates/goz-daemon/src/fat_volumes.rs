@@ -11,7 +11,8 @@ use goz_winfs::VolumeInfo;
 
 use crate::bootstrap;
 use crate::config::ConfigStore;
-use crate::saved_index::Store;
+use crate::offline::same;
+use crate::saved_index::{Saved, Store};
 use crate::volume_state::{VolumeKind, VolumeSet};
 
 /// What the two requests are answered from.
@@ -40,10 +41,13 @@ impl FatVolumes<'_> {
         let selected = self.config.selection();
         let attached = self.listed.iter().filter(|v| bootstrap::can_be_walked(v));
         let mut all: Vec<_> = attached.map(|v| (v.clone(), true, None)).collect();
-        for (vol, saved_ft) in self.store.saved() {
-            match all.iter_mut().find(|(v, ..)| same(v, &vol)) {
+        for Saved {
+            volume, saved_ft, ..
+        } in self.store.saved()
+        {
+            match all.iter_mut().find(|(v, ..)| same(v, &volume)) {
                 Some((.., saved)) => *saved = Some(saved_ft),
-                None => all.push((vol, false, Some(saved_ft))),
+                None => all.push((volume, false, Some(saved_ft))),
             }
         }
         for chosen in &selected.chosen {
@@ -91,6 +95,7 @@ impl FatVolumes<'_> {
                     self.choose(&vol, VolumeChoice::Auto)?;
                 }
                 self.store.forget_unless(|v| !same(v, &vol));
+                crate::supervisor::list_volumes_now();
                 if let Some(state) = state {
                     state.rescan_asked.store(true, Ordering::Release);
                 }
@@ -115,11 +120,6 @@ impl FatVolumes<'_> {
         follow_selection(self.config, self.store);
         Ok(())
     }
-}
-
-/// Whether both are one volume, wherever it is mounted.
-fn same(a: &VolumeInfo, b: &VolumeInfo) -> bool {
-    (&a.guid_path, a.serial, &a.filesystem) == (&b.guid_path, b.serial, &b.filesystem)
 }
 
 /// Starts indexing what is selected now, lets go of the rest, and deletes what

@@ -240,7 +240,7 @@ fn place_of(
 }
 
 /// The saved index, ready to be served.
-fn load(
+pub(crate) fn load(
     place: &Place,
     file: &MutexGuard<'_, ()>,
     state: &VolumeState,

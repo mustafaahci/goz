@@ -135,6 +135,9 @@ pub mod feature {
     /// `auto_include_removable_fat_volumes`, `fat_low_priority` and
     /// `fat_rescan_hours` are understood.
     pub const CHOOSE_VOLUMES: &str = "volumes:choose";
+    /// `QueryRequest::include_offline` and the option
+    /// `search_offline_fat_volumes` are understood.
+    pub const OFFLINE_VOLUMES: &str = "volumes:offline";
     /// `Request::GetConfig` and `Request::SetConfig` are understood.
     pub const CONFIG: &str = "config";
 }
@@ -165,6 +168,9 @@ pub struct IndexConfig {
     /// Keep the index of such a volume in a file, so that it can be searched
     /// at once after a start. Not one of Everything's names.
     pub save_fat_index: bool,
+    /// Search such volumes while they are not attached, by what was saved of
+    /// them. Not one of Everything's names.
+    pub search_offline_fat_volumes: bool,
     /// Check every folder of such a volume at low disk priority. Not one of
     /// Everything's names.
     pub fat_low_priority: bool,
@@ -192,6 +198,7 @@ impl Default for IndexConfig {
             index_fat_volumes: false,
             auto_include_removable_fat_volumes: false,
             save_fat_index: true,
+            search_offline_fat_volumes: false,
             fat_low_priority: true,
             fat_rescan_hours: 0,
         }
@@ -203,7 +210,7 @@ pub const RESCAN_HOURS_KEY: &str = "fat_rescan_hours";
 
 /// The key of every option that is on or off, Everything's spelling, in the
 /// order the options page lists them.
-pub const CONFIG_KEYS: [&str; 15] = [
+pub const CONFIG_KEYS: [&str; 16] = [
     "index_folder_size",
     "index_date_created",
     "fast_date_created_sort",
@@ -218,6 +225,7 @@ pub const CONFIG_KEYS: [&str; 15] = [
     "index_fat_volumes",
     "auto_include_removable_fat_volumes",
     "save_fat_index",
+    "search_offline_fat_volumes",
     "fat_low_priority",
 ];
 
@@ -253,6 +261,7 @@ impl IndexConfig {
             "index_fat_volumes" => &mut self.index_fat_volumes,
             "auto_include_removable_fat_volumes" => &mut self.auto_include_removable_fat_volumes,
             "save_fat_index" => &mut self.save_fat_index,
+            "search_offline_fat_volumes" => &mut self.search_offline_fat_volumes,
             "fat_low_priority" => &mut self.fat_low_priority,
             _ => return None,
         })
@@ -305,6 +314,8 @@ pub struct ConfigChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_fat_index: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_offline_fat_volumes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fat_low_priority: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fat_rescan_hours: Option<u32>,
@@ -336,6 +347,7 @@ impl ConfigChange {
             "index_fat_volumes" => &mut self.index_fat_volumes,
             "auto_include_removable_fat_volumes" => &mut self.auto_include_removable_fat_volumes,
             "save_fat_index" => &mut self.save_fat_index,
+            "search_offline_fat_volumes" => &mut self.search_offline_fat_volumes,
             "fat_low_priority" => &mut self.fat_low_priority,
             _ => return None,
         })
@@ -427,6 +439,11 @@ pub struct QueryRequest {
     /// The disk keeps no such date, so it is `None` while they are not.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub want_rtime: bool,
+    /// Search the exFAT and FAT32 volumes that are not attached too, by what
+    /// was saved of them ([`feature::OFFLINE_VOLUMES`]), while
+    /// `search_offline_fat_volumes` is on. Their rows are marked.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub include_offline: bool,
 }
 
 /// A server→client message.
@@ -514,6 +531,36 @@ pub struct QueryResults {
     /// there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_size: Option<u64>,
+    /// The volumes searched that are not attached, which
+    /// [`ResultItem::offline`] counts from 0. `volumes_incomplete` says
+    /// nothing of them: what is known of one is as old as it says here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline: Vec<OfflineVolume>,
+}
+
+/// An exFAT or FAT32 volume that is not attached, as it was when saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OfflineVolume {
+    pub guid: String,
+    pub serial: u32,
+    pub label: String,
+    /// Its mounts then; the paths of its rows start with the first. Another
+    /// volume can have it now.
+    pub mounts: Vec<String>,
+    /// A FILETIME.
+    pub saved_ft: i64,
+}
+
+impl OfflineVolume {
+    /// What to call it: its label, or else where it was.
+    pub fn name(&self) -> &str {
+        match (self.label.as_str(), self.mounts.first()) {
+            ("", Some(mount)) => mount,
+            ("", None) => &self.guid,
+            (label, _) => label,
+        }
+    }
 }
 
 /// One matched file or directory.
@@ -551,6 +598,10 @@ pub struct ResultItem {
     /// The Windows `FILE_ATTRIBUTE_*` bits, as `ctime_ft`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub attrib: Option<u32>,
+    /// Which of [`QueryResults::offline`] it is on. Nothing is at its path
+    /// now, or something else.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub offline: Option<u16>,
 }
 
 /// Daemon-wide index status.
@@ -994,6 +1045,7 @@ mod tests {
             metadata_pending: true,
             generation: 42,
             total_size: Some(u64::MAX),
+            offline: Vec::new(),
         }));
         // Empty page.
         rt_response(&Response::Results(QueryResults {
@@ -1004,6 +1056,7 @@ mod tests {
             metadata_pending: false,
             generation: 0,
             total_size: None,
+            offline: Vec::new(),
         }));
     }
 
@@ -1165,6 +1218,7 @@ mod tests {
             metadata_pending: false,
             generation: 0,
             total_size: None,
+            offline: Vec::new(),
         };
         let json = serde_json::to_string(&page).expect("serialize");
         assert!(!json.contains("total_size"), "json: {json}");

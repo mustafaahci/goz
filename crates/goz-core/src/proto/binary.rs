@@ -17,34 +17,38 @@
 //! total:      u64 LE    full match count (es totitems), repeated per page
 //! generation: u64 LE
 //! page_flags: u8        bit0 more, bit1 volumes_incomplete, bit2 metadata_pending,
-//!                       bit3 has_total_size
+//!                       bit3 has_total_size, bit4 has_offline
 //! count:      u32 LE    items in this page
 //! total_size: u64 LE    iff has_total_size: summed size of the matching files,
 //!                       repeated per page
+//! offline:    u32 LE length, then a JSON array of `OfflineVolume`, iff
+//!                       has_offline
 //! count items, each:
 //!   path_len: u32 LE    raw path byte length (WTF-8, mount prefix included)
 //!   path:     path_len bytes
 //!   iflags:   u8        bit0 is_dir, bit1 has_size, bit2 has_mtime,
 //!                       bit3 has_ctime, bit4 has_rtime, bit5 has_attrib,
-//!                       bit6 has_atime
+//!                       bit6 has_atime, bit7 is_offline
 //!   size:     u64 LE    iff has_size
 //!   mtime:    i64 LE    iff has_mtime
 //!   ctime:    i64 LE    iff has_ctime (FILETIME, date created)
 //!   rtime:    i64 LE    iff has_rtime (FILETIME, date recently changed)
 //!   attrib:   u32 LE    iff has_attrib (FILE_ATTRIBUTE_* bits)
 //!   atime:    i64 LE    iff has_atime (FILETIME, date accessed)
+//!   offline:  u16 LE    iff is_offline: which of the offline volumes
 //! ```
 //!
 //! Bits 3-6 are set only for a query that asked for those columns
 //! (`want_ctime` ...), which a client predating them never does, so its
-//! parser never meets a value it cannot skip.
+//! parser never meets a value it cannot skip. So are bit 7 and the offline
+//! volumes only for one that asked for those.
 //!
 //! Paths travel as raw WTF-8, exactly the bytes the daemon stored. The decoder
 //! lossy-decodes them to `ResultItem::path` and, when they were not valid UTF-8,
 //! reconstructs the exact UTF-16 into `path_u16` from the same bytes, so a page
 //! round-trips to the identical [`ResultItem`]s the JSON path produced.
 
-use super::types::{QueryResults, ResultItem};
+use super::types::{OfflineVolume, QueryResults, ResultItem};
 use crate::wtf8;
 
 /// Response frame tag: the body is a JSON [`super::Response`].
@@ -56,6 +60,7 @@ const FLAG_MORE: u8 = 1;
 const FLAG_VOLUMES_INCOMPLETE: u8 = 1 << 1;
 const FLAG_METADATA_PENDING: u8 = 1 << 2;
 const FLAG_TOTAL_SIZE: u8 = 1 << 3;
+const FLAG_OFFLINE: u8 = 1 << 4;
 
 const IFLAG_IS_DIR: u8 = 1;
 const IFLAG_HAS_SIZE: u8 = 1 << 1;
@@ -64,6 +69,11 @@ const IFLAG_HAS_CTIME: u8 = 1 << 3;
 const IFLAG_HAS_RTIME: u8 = 1 << 4;
 const IFLAG_HAS_ATTRIB: u8 = 1 << 5;
 const IFLAG_HAS_ATIME: u8 = 1 << 6;
+const IFLAG_IS_OFFLINE: u8 = 1 << 7;
+
+/// Where the flags of a results header are: after the tag, `total` and
+/// `generation`.
+const FLAGS_AT: usize = 1 + 8 + 8;
 
 /// The optional columns of one item, each sent only when the query asked
 /// for it and it could be read.
@@ -73,6 +83,8 @@ pub struct ItemColumns {
     pub rtime: Option<i64>,
     pub attrib: Option<u32>,
     pub atime: Option<i64>,
+    /// Which of the page's offline volumes the item is on.
+    pub offline: Option<u16>,
 }
 
 impl ItemColumns {
@@ -83,6 +95,7 @@ impl ItemColumns {
             rtime: item.rtime_ft,
             attrib: item.attrib,
             atime: item.atime_ft,
+            offline: item.offline,
         }
     }
 }
@@ -130,12 +143,23 @@ pub fn push_results_header(
     }
 }
 
+/// Adds the offline volumes searched to the header [`push_results_header`]
+/// just wrote at `header_at`.
+pub fn push_offline(out: &mut Vec<u8>, header_at: usize, volumes: &[OfflineVolume]) {
+    if volumes.is_empty() {
+        return;
+    }
+    out[header_at + FLAGS_AT] |= FLAG_OFFLINE;
+    let json = serde_json::to_vec(volumes).expect("serializing names and numbers is infallible");
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json);
+}
+
 /// Rewrites `more` and `count` in a results header that
 /// [`push_results_header`] wrote at the start of `page`. The daemon knows both
 /// only after it has resolved a page's rows (a row whose entry vanished since
 /// the scan is dropped), so it pushes the header first and fixes it up here.
 pub fn patch_results_header(page: &mut [u8], more: bool, count: u32) {
-    const FLAGS_AT: usize = 1 + 8 + 8; // tag, total, generation
     const COUNT_AT: usize = FLAGS_AT + 1;
     if more {
         page[FLAGS_AT] |= FLAG_MORE;
@@ -191,6 +215,9 @@ pub fn push_item_with(
     if cols.atime.is_some() {
         iflags |= IFLAG_HAS_ATIME;
     }
+    if cols.offline.is_some() {
+        iflags |= IFLAG_IS_OFFLINE;
+    }
     out.push(iflags);
     if let Some(s) = size {
         out.extend_from_slice(&s.to_le_bytes());
@@ -209,6 +236,9 @@ pub fn push_item_with(
     }
     if let Some(a) = cols.atime {
         out.extend_from_slice(&a.to_le_bytes());
+    }
+    if let Some(v) = cols.offline {
+        out.extend_from_slice(&v.to_le_bytes());
     }
 }
 
@@ -231,6 +261,7 @@ fn raw_path_bytes<'a>(item: &'a ResultItem, scratch: &'a mut Vec<u8>) -> &'a [u8
 /// Convenience for tests and any non-streaming caller; the daemon pages and
 /// frames itself with [`push_results_header`] / [`push_item`].
 pub fn encode_results_payload(page: &QueryResults, out: &mut Vec<u8>) {
+    let header_at = out.len();
     push_results_header(
         out,
         page.total,
@@ -241,6 +272,7 @@ pub fn encode_results_payload(page: &QueryResults, out: &mut Vec<u8>) {
         page.total_size,
         page.items.len() as u32,
     );
+    push_offline(out, header_at, &page.offline);
     let mut scratch = Vec::new();
     for it in &page.items {
         let raw = raw_path_bytes(it, &mut scratch);
@@ -271,6 +303,9 @@ impl<'a> Reader<'a> {
         let slice = self.buf.get(self.pos..end).ok_or(BinError("truncated"))?;
         self.pos = end;
         Ok(slice.try_into().expect("slice len N"))
+    }
+    fn u16(&mut self) -> Result<u16, BinError> {
+        Ok(u16::from_le_bytes(self.arr()?))
     }
     fn u32(&mut self) -> Result<u32, BinError> {
         Ok(u32::from_le_bytes(self.arr()?))
@@ -303,6 +338,12 @@ pub fn decode_results_payload(body: &[u8]) -> Result<QueryResults, BinError> {
     let total_size = (flags & FLAG_TOTAL_SIZE != 0)
         .then(|| r.u64())
         .transpose()?;
+    let offline = if flags & FLAG_OFFLINE != 0 {
+        let len = r.u32()? as usize;
+        serde_json::from_slice(r.bytes(len)?).map_err(|_| BinError("offline volumes"))?
+    } else {
+        Vec::new()
+    };
     let mut items = Vec::with_capacity(count.min(1 << 20));
     for _ in 0..count {
         let plen = r.u32()? as usize;
@@ -326,6 +367,9 @@ pub fn decode_results_payload(body: &[u8]) -> Result<QueryResults, BinError> {
         let atime = (iflags & IFLAG_HAS_ATIME != 0)
             .then(|| r.i64())
             .transpose()?;
+        let on = (iflags & IFLAG_IS_OFFLINE != 0)
+            .then(|| r.u16())
+            .transpose()?;
         let lossy = core::str::from_utf8(path).is_err();
         items.push(ResultItem {
             path: wtf8::to_string_lossy(path),
@@ -337,6 +381,7 @@ pub fn decode_results_payload(body: &[u8]) -> Result<QueryResults, BinError> {
             atime_ft: atime,
             rtime_ft: rtime,
             attrib,
+            offline: on,
         });
     }
     Ok(QueryResults {
@@ -347,6 +392,7 @@ pub fn decode_results_payload(body: &[u8]) -> Result<QueryResults, BinError> {
         metadata_pending: flags & FLAG_METADATA_PENDING != 0,
         generation,
         total_size,
+        offline,
     })
 }
 
@@ -393,6 +439,7 @@ mod tests {
             rtime: Some(22),
             attrib: Some(0x0040_0021),
             atime: Some(33),
+            offline: None,
         };
         push_item_with(&mut out, b"C:\\a", false, Some(5), Some(6), &cols);
         let mut want = Vec::new();
@@ -443,6 +490,45 @@ mod tests {
                 metadata_pending: false,
                 generation: 0,
                 total_size: None,
+                offline: Vec::new(),
+            });
+        }
+    }
+
+    /// The offline volumes come after the total size, and an item on one says
+    /// which.
+    #[test]
+    fn offline_volumes_round_trip() {
+        for total_size in [None, Some(7)] {
+            round_trip(&QueryResults {
+                total: 2,
+                items: vec![
+                    ResultItem {
+                        path: r"X:\a".into(),
+                        atime_ft: Some(3),
+                        offline: Some(1),
+                        ..ResultItem::default()
+                    },
+                    ResultItem {
+                        path: r"C:\b".into(),
+                        ..ResultItem::default()
+                    },
+                ],
+                more: true,
+                volumes_incomplete: false,
+                metadata_pending: false,
+                generation: 0,
+                total_size,
+                offline: vec![
+                    OfflineVolume::default(),
+                    OfflineVolume {
+                        label: "Ph\u{f6}tos".into(),
+                        mounts: vec![r"X:\".into()],
+                        serial: u32::MAX,
+                        saved_ft: 5,
+                        ..OfflineVolume::default()
+                    },
+                ],
             });
         }
     }
@@ -457,6 +543,7 @@ mod tests {
             metadata_pending: false,
             generation: 0,
             total_size: None,
+            offline: Vec::new(),
         });
     }
 
@@ -480,6 +567,7 @@ mod tests {
                 metadata_pending: true,
                 generation: 0,
                 total_size,
+                offline: Vec::new(),
             });
         }
     }
@@ -533,6 +621,7 @@ mod tests {
             metadata_pending: true,
             generation: 42,
             total_size: None,
+            offline: Vec::new(),
         });
     }
 
@@ -560,6 +649,7 @@ mod tests {
             metadata_pending: false,
             generation: 0,
             total_size: None,
+            offline: Vec::new(),
         };
         round_trip(&page);
     }
@@ -583,6 +673,7 @@ mod tests {
                 metadata_pending: false,
                 generation: 0,
                 total_size: None,
+                offline: Vec::new(),
             },
             &mut payload,
         );
@@ -624,6 +715,7 @@ mod tests {
                 metadata_pending: false,
                 generation: 0,
                 total_size: None,
+                offline: Vec::new(),
             },
             &mut from_items,
         );

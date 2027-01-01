@@ -192,6 +192,9 @@ pub struct EsPlan {
     /// Native `--insecure-no-server-check`: skip the pipe-server owner-SID
     /// verification (dev escape hatch).
     pub insecure_no_server_check: bool,
+    /// Native `--offline`: search the exFAT and FAT32 volumes that are not
+    /// attached too.
+    pub offline: bool,
     /// Native `--config get` or `--config set KEY=0|1...`: read or change
     /// gozd's index options instead of searching.
     pub config: Option<ConfigCommand>,
@@ -248,6 +251,7 @@ impl Default for EsPlan {
             status: false,
             server_version: false,
             insecure_no_server_check: false,
+            offline: false,
             config: None,
             volumes: None,
         }
@@ -422,6 +426,8 @@ pub(super) enum SwitchAction {
     ServerVersion,
     /// `--insecure-no-server-check`: skip the pipe server's trust check.
     InsecureNoServerCheck,
+    /// Native `--offline`: search the volumes that are not attached too.
+    Offline,
     /// Native `--config`: consume `get`, or `set` and every later token as
     /// `KEY=0|1`.
     Config,
@@ -462,6 +468,7 @@ impl SwitchAction {
             | SwitchAction::SearchRest
             | SwitchAction::Argv(_)
             | SwitchAction::Json
+            | SwitchAction::Offline
             | SwitchAction::ResultCount
             | SwitchAction::TotalSize
             | SwitchAction::NoResultError
@@ -1000,6 +1007,13 @@ pub(super) const SWITCHES: &[Switch] = &[
         help: "Print the version of the running gozd",
     },
     Switch {
+        spelling: names(&[], &["offline"], SwitchAction::Offline),
+        group: Group::Other,
+        quick: false,
+        help: "Search the exFAT and FAT32 volumes that are not attached too, which needs \
+               search_offline_fat_volumes on",
+    },
+    Switch {
         spelling: names(&[], &["config"], SwitchAction::Config),
         group: Group::Other,
         quick: false,
@@ -1402,7 +1416,15 @@ fn parse_tokens(mut tokens: impl Tokens) -> Result<Command, EsFatal> {
     if pending.regex {
         text.insert_str(0, "regex*:");
     }
-    check_search_text(&text, plan.match_case)?;
+    let content = check_search_text(&text, plan.match_case)?;
+    if plan.offline && (content || plan.format.is_some()) {
+        return Err(EsFatal {
+            exit_code: Exit::BadParam.code(),
+            message: "--offline works with neither content: nor an export: the files are not \
+                      there to read, and an export could not say so"
+                .into(),
+        });
+    }
     // The switches' terms go first: after the text, an operator, an open
     // quote or a `name*:` there would take them in (see the module docs).
     let mut query: Vec<String> = pending.filters.iter().map(|f| f.to_string()).collect();
@@ -1435,10 +1457,11 @@ fn parse_tokens(mut tokens: impl Tokens) -> Result<Command, EsFatal> {
 /// size, nesting too deep, too many terms; and more `content:` terms than
 /// the client searches in one query. A `dm:` value is left to gozd, which
 /// reads it against its own clock and regional date order. A content term
-/// is the client's to search (see `query::content`), so it passes.
-fn check_search_text(text: &str, match_case: bool) -> Result<(), EsFatal> {
+/// is the client's to search (see `query::content`), so it passes, and this
+/// says whether there is one.
+fn check_search_text(text: &str, match_case: bool) -> Result<bool, EsFatal> {
     match ContentQuery::new(text, match_case) {
-        Ok(_) => Ok(()),
+        Ok(query) => Ok(!query.is_plain()),
         Err(error) => Err(EsFatal::bad_search(&error)),
     }
 }
@@ -1659,6 +1682,7 @@ fn apply_switch(
         }
         SwitchAction::Argv(on) => tokens.set_argv(on),
         SwitchAction::Json => plan.json = true,
+        SwitchAction::Offline => plan.offline = true,
         SwitchAction::ResultCount => plan.result_count = true,
         SwitchAction::TotalSize => plan.total_size = true,
         SwitchAction::NoResultError => plan.no_result_error = true,
@@ -2622,6 +2646,11 @@ mod tests {
                 change: VolumeChange::Choose(VolumeChoice::Exclude),
             })
         );
+        let offline = plan(&["--offline", "--json", "x"]);
+        assert!(offline.offline && offline.json);
+        for refused in [&["--offline", "-csv", "x"][..], &["--offline", "content:x"]] {
+            assert_eq!(fatal(refused).exit_code, 4, "{refused:?}");
+        }
         let Some(ConfigCommand::Set(change)) =
             plan(&["--config", "set", "fat_rescan_hours=24"]).config
         else {

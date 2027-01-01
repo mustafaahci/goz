@@ -220,6 +220,9 @@ mod win {
         if query.want_ctime || query.want_atime || query.want_attrib || query.want_rtime {
             require(&mut connection, feature::COLUMNS, "these columns")?;
         }
+        if query.include_offline {
+            require(&mut connection, feature::OFFLINE_VOLUMES, "--offline")?;
+        }
         // Content terms are searched here, under the user's own account:
         // gozd gets the queries around them (see `content`).
         let split = match goz_core::query::ContentQuery::new(&query.query, query.match_case) {
@@ -302,11 +305,13 @@ mod win {
         }
     }
 
-    /// The warning that volumes are still indexing, printed once, when the
-    /// first page that says so arrives and before its rows.
+    /// The warnings that volumes are still indexing, and that some are not
+    /// attached, each printed once, when the first page that says so arrives
+    /// and before its rows.
     #[derive(Default)]
     pub(crate) struct IncompleteWarning {
         printed: bool,
+        offline_named: bool,
     }
 
     impl IncompleteWarning {
@@ -316,6 +321,17 @@ mod win {
                 eprintln!(
                     "goz: warning: some volumes are still indexing or unavailable; results may be incomplete"
                 );
+            }
+            // Every page lists the same ones.
+            if !std::mem::replace(&mut self.offline_named, true) {
+                for v in &page.offline {
+                    let mount = v.mounts.first().map_or("", String::as_str);
+                    let saved = format_date_local(v.saved_ft, &jiff::tz::TimeZone::system());
+                    eprintln!(
+                        "goz: {} ({mount}) is not attached; its results are as of {saved}",
+                        v.name()
+                    );
+                }
             }
         }
     }
@@ -506,6 +522,7 @@ mod win {
             want_atime: plan.columns.contains(&EsColumn::DateAccessed),
             want_attrib: plan.columns.contains(&EsColumn::Attributes),
             want_rtime: plan.columns.contains(&EsColumn::DateRecentlyChanged),
+            include_offline: plan.offline,
         }
     }
 

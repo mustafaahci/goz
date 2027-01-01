@@ -133,7 +133,8 @@ fn es_groups(grouping: &str) -> u8 {
 }
 
 /// Appends one line of the listing: the cells `opts` asks for, then the
-/// path and LF.
+/// path and LF. A path on a volume that is not attached is no path to open,
+/// so its line says that first.
 pub fn write_plain_row(opts: &PlainOptions, row: &Row<'_>, out: &mut Vec<u8>) {
     // How far the cells so far ran past their widths, which the padding of
     // the cells after them pays first, as es does.
@@ -170,6 +171,9 @@ pub fn write_plain_row(opts: &PlainOptions, row: &Row<'_>, out: &mut Vec<u8>) {
             pad(fill, out);
         }
         out.push(b' ');
+    }
+    if let Some(volume) = row.offline {
+        out.extend_from_slice(format!("[not attached: {volume}] ").as_bytes());
     }
     if opts.quote {
         out.push(b'"');
@@ -261,6 +265,7 @@ mod tests {
             metadata_pending: false,
             generation: 0,
             total_size: None,
+            offline: Vec::new(),
         };
         let listing = |columns: &[EsColumn]| {
             let format = Format::Plain(PlainOptions {

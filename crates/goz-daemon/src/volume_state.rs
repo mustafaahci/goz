@@ -17,6 +17,7 @@ use goz_winfs::VolumeInfo;
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use tokio::sync::watch;
 
+use crate::offline::same;
 use crate::saved_index;
 
 /// Counts the changes published by every volume, and the volumes found and
@@ -66,6 +67,9 @@ pub(crate) struct VolumeState {
     /// and empty for another.
     pub serial: u32,
     pub label: String,
+    /// It is not attached: its index is what was saved of it, and no path in
+    /// it may be read (see [`crate::offline`]).
+    pub detached: bool,
     /// A walked volume on a stick or a card.
     pub is_removable: bool,
     /// Builds of a walked volume's index so far: what sets the ids of one
@@ -151,6 +155,7 @@ impl VolumeState {
             serial: 0,
             label: String::new(),
             is_removable: false,
+            detached: false,
             walks: AtomicU16::new(0),
             walk: Mutex::new(WalkInfo::default()),
             walk_next_id: AtomicU64::new(0),
@@ -167,6 +172,28 @@ impl VolumeState {
             published_generation: AtomicU64::new(0),
             column_build: Mutex::new(ColumnBuild::default()),
             tailless_columns: AtomicBool::new(false),
+        }
+    }
+
+    /// `found`, a walked volume, as `loaded` from `place`, where it is saved.
+    pub(crate) fn saved_offline(
+        found: Self,
+        loaded: saved_index::Loaded,
+        place: saved_index::Place,
+    ) -> Self {
+        let header = &loaded.header;
+        *found.walk.lock() = WalkInfo {
+            scanned_ft: Some(header.scanned_ft),
+            saved_ft: Some(header.saved_ft),
+            ..WalkInfo::default()
+        };
+        Self {
+            detached: true,
+            index: RwLock::new(loaded.index),
+            phase: RwLock::new(VolumePhase::Offline),
+            indexed: AtomicBool::new(true),
+            saved: Mutex::new(Some(place)),
+            ..found
         }
     }
 
@@ -262,21 +289,73 @@ pub(crate) type VolumeSet = Arc<Vec<Arc<VolumeState>>>;
 /// indexes of its volumes in snapshot order, and two queries taking them in
 /// opposite orders could deadlock behind a waiting tail writer.
 #[derive(Default)]
-pub(crate) struct VolumeRegistry(RwLock<VolumeSet>);
+pub(crate) struct VolumeRegistry(RwLock<Registered>);
+
+#[derive(Default)]
+struct Registered {
+    indexed: VolumeSet,
+    /// See [`crate::offline`].
+    offline: VolumeSet,
+}
 
 impl VolumeRegistry {
     /// The indexed volumes now.
     pub(crate) fn current(&self) -> VolumeSet {
-        self.0.read().clone()
+        self.0.read().indexed.clone()
+    }
+
+    /// The volumes that are not attached but searchable, less any forgotten or
+    /// switched off since.
+    pub(crate) fn offline(&self) -> VolumeSet {
+        let offline = self.0.read().offline.clone();
+        let wanted = |v: &VolumeState| v.saved.lock().as_ref().is_some_and(|p| p.wanted());
+        if offline.iter().all(|v| wanted(v)) {
+            return offline;
+        }
+        Arc::new(offline.iter().filter(|v| wanted(v)).cloned().collect())
+    }
+
+    /// Adds a volume that is not attached, unless it is by now.
+    pub(crate) fn add_offline(&self, volume: Arc<VolumeState>) {
+        {
+            let mut set = self.0.write();
+            let is = volume.as_found();
+            if set.indexed.iter().any(|v| same(&v.as_found(), &is)) {
+                return;
+            }
+            let mut offline = Vec::clone(&set.offline);
+            offline.push(volume);
+            set.offline = Arc::new(offline);
+        }
+        announce_change();
+    }
+
+    pub(crate) fn retain_offline(&self, keep: impl Fn(&VolumeState) -> bool) {
+        let gone = {
+            let mut set = self.0.write();
+            let kept: Vec<_> = set.offline.iter().filter(|v| keep(v)).cloned().collect();
+            let gone = kept.len() < set.offline.len();
+            if gone {
+                set.offline = Arc::new(kept);
+            }
+            gone
+        };
+        if gone {
+            announce_change();
+        }
     }
 
     /// Indexes `volume` from the next snapshot on.
     pub(crate) fn add(&self, volume: Arc<VolumeState>) {
         {
             let mut set = self.0.write();
-            let mut volumes = Vec::clone(&set);
+            let is = volume.as_found();
+            let away = set.offline.iter().filter(|v| !same(&v.as_found(), &is));
+            let away: Vec<_> = away.cloned().collect();
+            set.offline = Arc::new(away);
+            let mut volumes = Vec::clone(&set.indexed);
             volumes.push(volume);
-            *set = Arc::new(volumes);
+            set.indexed = Arc::new(volumes);
         }
         announce_change();
     }
@@ -285,8 +364,9 @@ impl VolumeRegistry {
     pub(crate) fn remove(&self, guid: &str) {
         {
             let mut set = self.0.write();
-            let volumes = set.iter().filter(|v| v.guid != guid).cloned().collect();
-            *set = Arc::new(volumes);
+            let left = set.indexed.iter().filter(|v| v.guid != guid);
+            let left: Vec<_> = left.cloned().collect();
+            set.indexed = Arc::new(left);
         }
         announce_change();
     }

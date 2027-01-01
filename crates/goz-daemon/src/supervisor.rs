@@ -541,6 +541,10 @@ struct Fleet {
     let_go: Vec<Arc<VolumeState>>,
     /// The threads that save the earlier ones.
     savers: Vec<JoinHandle<()>>,
+    /// What is saved, or wanted of it, may have changed since the volumes not
+    /// attached were last brought in step with it, and the thread that does.
+    offline_due: bool,
+    offline: Option<JoinHandle<()>>,
 }
 
 /// A volume let go of for a removal that has not ended.
@@ -562,6 +566,8 @@ impl Fleet {
             selection: crate::config::selection,
             let_go: Vec::new(),
             savers: Vec::new(),
+            offline_due: true,
+            offline: None,
         }
     }
 
@@ -576,6 +582,7 @@ impl Fleet {
         if self.reconcile_once(listed) {
             self.reconcile_once(listed);
         }
+        self.follow_offline();
     }
 
     /// Returns whether a volume was let go of.
@@ -587,6 +594,7 @@ impl Fleet {
         let let_go = !changes.gone.is_empty();
         // Once shutdown has begun, stop_all stops every tail, so a volume left
         // waits for it, and a volume found now would only be stopped.
+        self.offline_due |= let_go;
         for guid in changes.gone {
             if self.signals.stopping() {
                 return false;
@@ -680,6 +688,28 @@ impl Fleet {
         }
     }
 
+    /// Brings the volumes searched while not attached in step with what is
+    /// saved and wanted, on a thread of its own, once that may have changed.
+    fn follow_offline(&mut self) {
+        let busy = self.offline.as_ref().is_some_and(|t| !t.is_finished());
+        if !self.offline_due || busy || self.signals.stopping() {
+            return;
+        }
+        self.offline_due = false;
+        let (volumes, signals) = (self.volumes.clone(), self.signals.clone());
+        let selected = (self.selection)();
+        let spawned = std::thread::Builder::new()
+            .name("goz-offline-volumes".into())
+            .spawn(move || {
+                let store = saved_index::store();
+                crate::offline::refresh(&volumes, store, &selected, || !signals.stopping());
+            });
+        match spawned {
+            Ok(thread) => self.offline = Some(thread),
+            Err(e) => tracing::warn!(error = %e, "cannot load the volumes that are not attached"),
+        }
+    }
+
     /// Acts on the removals `posted`, answering each query once its volume is
     /// let go of, and returns whether the volumes should be listed now. `None`
     /// once shutdown has begun: the removals left go back to [`Signals`], so
@@ -700,7 +730,9 @@ impl Fleet {
                 let _ = done.send(());
             }
             self.save_let_go();
+            self.offline_due = true;
         }
+        self.follow_offline();
         (!self.signals.stopping()).then_some(relist)
     }
 
@@ -1056,7 +1088,9 @@ fn scan_loop(fleet: &mut Fleet, signals: &Signals) {
         let Some(relist) = fleet.act_on(posted) else {
             return;
         };
-        if signals.take_relist() || relist {
+        let asked = signals.take_relist();
+        fleet.offline_due |= asked;
+        if asked || relist {
             // A volume found now must get its first poll a full scan
             // interval after its start, the grace `poll_revival` assumes.
             fleet.discover();

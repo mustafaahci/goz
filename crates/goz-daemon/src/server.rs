@@ -15,12 +15,13 @@ use goz_core::fold::fold;
 use goz_core::index::columns::as_kept;
 use goz_core::index::{Column, Columns, PathStatus, VolumeIndex};
 use goz_core::proto::{
-    ColumnStatus, ConfigChange, DaemonStatus, ItemColumns, MemPair, PIPE_NAME, PROTO_VERSION,
-    ProtoError, Request, Response, VolumeMemory, VolumeStatus, feature, push_item_with,
+    ColumnStatus, ConfigChange, DaemonStatus, ItemColumns, MemPair, OfflineVolume, PIPE_NAME,
+    PROTO_VERSION, ProtoError, Request, Response, VolumeMemory, VolumeStatus, feature,
+    push_item_with, push_offline,
 };
 use goz_core::proto::{
     MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PAGE_ROWS, QueryRequest, encode_response_frame,
-    patch_results_header, push_item, push_results_header,
+    patch_results_header, push_results_header,
 };
 use goz_core::query::{
     BasicInfo, Budget, DiskProps, HitRef, Stopped, column_key, disk_columns, extension_key,
@@ -431,7 +432,11 @@ async fn handle_connection(
                 Ok(Request::Query(q)) => {
                     let received = Instant::now();
                     let shape = QueryShape::of(&q);
-                    let vols = volumes.current();
+                    let mut vols = volumes.current();
+                    if q.include_offline && config::selection().offline {
+                        let offline = volumes.offline();
+                        vols = Arc::new(vols.iter().chain(offline.iter()).cloned().collect());
+                    }
                     let cancel = Arc::new(AtomicBool::new(false));
                     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(QUERY_PAGE_BACKLOG);
                     let encoder = tokio::task::spawn_blocking({
@@ -691,13 +696,21 @@ fn stream_query_binary(
     // One sorted run of references per volume with hits, plus that volume.
     let mut runs: Vec<Run> = Vec::new();
     let mut vols: Vec<Arc<VolumeState>> = Vec::new();
+    // The volumes searched that are not attached, and which of them each run
+    // is of.
+    let mut offline: Vec<OfflineVolume> = Vec::new();
+    let mut run_offline: Vec<Option<u16>> = Vec::new();
     let mut total: u64 = 0;
     let mut total_size: Option<u64> = q.want_total_size.then_some(0);
     let mut volumes_incomplete = false;
     let mut metadata_pending = false;
 
     for (vol, scope) in &targets {
-        if !vol.phase.read().is_complete() {
+        let on_offline = vol.detached.then(|| {
+            offline.push(offline_volume(vol));
+            offline.len() as u16 - 1
+        });
+        if !vol.detached && !vol.phase.read().is_complete() {
             volumes_incomplete = true;
         }
         if *vol.metadata_pending.read() {
@@ -804,6 +817,7 @@ fn stream_query_binary(
         if !outcome.refs.is_empty() {
             runs.push(Run::new(outcome.refs, disk));
             vols.push(vol.clone());
+            run_offline.push(on_offline);
         }
     }
     let want_cols = q.want_ctime || q.want_atime || q.want_attrib || q.want_rtime;
@@ -847,6 +861,7 @@ fn stream_query_binary(
             total_size,
             0,
         );
+        push_offline(&mut out, header_at, &offline);
         let mut count = 0u32;
         let mut taken = 0usize;
         // With columns asked for, the rows wait for the lock to go before
@@ -888,7 +903,8 @@ fn stream_query_binary(
             let size = q.want_size.then(|| entry.size()).flatten();
             let mtime = q.want_mtime.then(|| entry.mtime()).flatten();
             if want_cols {
-                let (cols, need) = row_columns(index, href.idx, &q, runs[ri].disk.as_deref());
+                let (mut cols, need) = row_columns(index, href.idx, &q, runs[ri].disk.as_deref());
+                cols.offline = run_offline[ri];
                 let start_at = paths.len();
                 paths.extend_from_slice(&path);
                 pending_bytes += path.len() + 48;
@@ -903,7 +919,11 @@ fn stream_query_binary(
                     run: ri,
                 });
             } else {
-                push_item(&mut out, &path, entry.is_dir(), size, mtime);
+                let cols = ItemColumns {
+                    offline: run_offline[ri],
+                    ..ItemColumns::default()
+                };
+                push_item_with(&mut out, &path, entry.is_dir(), size, mtime, &cols);
             }
             count += 1;
         }
@@ -1053,7 +1073,12 @@ enum DiskReader {
 }
 
 impl DiskReader {
+    /// `None` too for a volume that is not attached: at its paths there is
+    /// nothing, or another disk.
     fn open(vol: &VolumeState) -> Option<Self> {
+        if vol.detached {
+            return None;
+        }
         match vol.kind {
             VolumeKind::Ntfs => VolumeHint::open(&vol.guid).ok().map(Self::ById),
             VolumeKind::Walked => Some(Self::ByPath(vol.guid.encode_utf16().collect())),
@@ -1167,6 +1192,7 @@ fn features(volumes: &VolumeSet) -> Vec<String> {
         feature::FAT_VOLUMES,
         feature::SAVED_VOLUMES,
         feature::CHOOSE_VOLUMES,
+        feature::OFFLINE_VOLUMES,
         feature::SORT_DATE_CREATED,
         feature::SORT_DATE_ACCESSED,
         feature::SORT_ATTRIBUTES,
@@ -1264,6 +1290,7 @@ fn set_config(
                     c.index_fat_volumes,
                     c.auto_include_removable_fat_volumes,
                     c.save_fat_index,
+                    c.search_offline_fat_volumes,
                 )
             };
             if fat(&before) != fat(&now) {
@@ -1476,21 +1503,33 @@ enum VolScope {
     Rel(Vec<u8>),
 }
 
+fn offline_volume(vol: &VolumeState) -> OfflineVolume {
+    OfflineVolume {
+        guid: vol.guid.clone(),
+        serial: vol.serial,
+        label: vol.label.clone(),
+        mounts: vol.mounts.clone(),
+        saved_ft: vol.walk.lock().saved_ft.unwrap_or_default(),
+    }
+}
+
 /// Resolves which volumes (and per-volume unresolved scope) a query targets.
 /// A scope belongs to the volume with the longest mount prefix it starts with,
 /// so a volume mounted in a folder of another (`C:\mnt\usb\`) gets the scopes
-/// under that folder wherever it sits in the volume set.
+/// under that folder wherever it sits in the volume set. Of those not attached
+/// every one that had such a prefix is searched: several had the same letter.
 fn targets(volumes: &VolumeSet, scope: &Option<String>) -> Vec<(Arc<VolumeState>, VolScope)> {
     match scope {
         None => volumes.iter().map(|v| (v.clone(), VolScope::All)).collect(),
         Some(path) => {
-            let Some((vol, at)) = volumes
-                .iter()
-                .filter_map(|v| scope_under(path, v.mount_prefix()).map(|at| (v, at)))
-                .max_by_key(|&(_, at)| at)
-            else {
-                return Vec::new();
+            let under = |v: &Arc<VolumeState>| {
+                scope_under(path, v.mount_prefix()).map(|at| (v.clone(), at))
             };
+            let (away, here): (Vec<_>, Vec<_>) = volumes
+                .iter()
+                .filter_map(under)
+                .partition(|(v, _)| v.detached);
+            let here = here.into_iter().max_by_key(|&(_, at)| at);
             // Trim trailing separators. `VolumeIndex::path_of` emits `dir\name`
             // with no trailing separator, so an untrimmed `Windows\` (what shell
             // tab-completion produces, and what the CLI's `std::path::absolute`
@@ -1498,16 +1537,19 @@ fn targets(volumes: &VolumeSet, scope: &Option<String>) -> Vec<(Arc<VolumeState>
             // path: the scope cache would fail validation and re-walk the tree
             // on every keystroke, with correct results and no other symptom.
             // Trimming also lets both spellings share one cache entry.
-            let raw = &path.as_bytes()[at..];
-            let start = raw
-                .iter()
-                .position(|&b| b != b'\\' && b != b'/')
-                .unwrap_or(raw.len());
-            let end = raw
-                .iter()
-                .rposition(|&b| b != b'\\' && b != b'/')
-                .map_or(start, |i| i + 1);
-            vec![(vol.clone(), VolScope::Rel(raw[start..end].to_vec()))]
+            let rel = |(vol, at): (Arc<VolumeState>, usize)| {
+                let raw = &path.as_bytes()[at..];
+                let start = raw
+                    .iter()
+                    .position(|&b| b != b'\\' && b != b'/')
+                    .unwrap_or(raw.len());
+                let end = raw
+                    .iter()
+                    .rposition(|&b| b != b'\\' && b != b'/')
+                    .map_or(start, |i| i + 1);
+                (vol, VolScope::Rel(raw[start..end].to_vec()))
+            };
+            here.into_iter().chain(away).map(rel).collect()
         }
     }
 }
@@ -2138,6 +2180,43 @@ mod tests {
                 other => panic!("expected Results, got {other:?}"),
             })
             .collect()
+    }
+
+    /// Every row on a volume that is not attached names it, also with another
+    /// disk at its letter; those volumes do not make a page incomplete, and no
+    /// column is read from the paths they had.
+    #[test]
+    fn rows_of_volumes_not_attached_are_marked() {
+        let away = |label: &str| {
+            Arc::new(VolumeState {
+                index: RwLock::new(merge_index()),
+                phase: RwLock::new(VolumePhase::Offline),
+                detached: true,
+                label: label.into(),
+                ..VolumeState::found("guid".into(), vec![r"C:\".into()])
+            })
+        };
+        let vols = set(&[
+            volume(r"C:\", merge_index(), VolumePhase::Live),
+            away("one"),
+            away("two"),
+        ]);
+        for want_ctime in [false, true] {
+            let mut q = query("a.log");
+            q.want_ctime = want_ctime;
+            for scope in [None, Some(r"C:\z".to_string())] {
+                q.scope = scope;
+                let pages = results(&encode_query_binary(&vols, q.clone()));
+                assert_eq!((pages.len(), pages[0].total), (1, 3));
+                assert!(!pages[0].volumes_incomplete);
+                let labels: Vec<_> = pages[0].offline.iter().map(|v| &v.label[..]).collect();
+                assert_eq!(labels, ["one", "two"]);
+                let mut on: Vec<_> = pages[0].items.iter().map(|i| i.offline).collect();
+                on.sort();
+                assert_eq!(on, [None, Some(0), Some(1)]);
+                assert!(pages[0].items.iter().all(|i| i.ctime_ft.is_none()));
+            }
+        }
     }
 
     /// The documented terminal-frame invariant. A client reads until it sees
@@ -2799,6 +2878,7 @@ mod tests {
                 "volumes:fat",
                 "volumes:saved",
                 "volumes:choose",
+                "volumes:offline",
                 "sort:date_created",
                 "sort:date_accessed",
                 "sort:attributes",

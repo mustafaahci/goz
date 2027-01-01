@@ -65,6 +65,14 @@ pub(crate) struct Place {
     identity: VolumeIdentity,
 }
 
+/// A saved index, by its header.
+pub(crate) struct Saved {
+    pub volume: VolumeInfo,
+    /// A FILETIME.
+    pub saved_ft: i64,
+    pub place: Place,
+}
+
 /// The daemon's store.
 pub(crate) fn store() -> &'static Store {
     static STORE: LazyLock<Store> = LazyLock::new(|| {
@@ -115,8 +123,8 @@ impl Store {
         slots.entry(path).or_insert_with_key(new).clone()
     }
 
-    /// Every volume with a saved index, and when that was saved, a FILETIME.
-    pub(crate) fn saved(&self) -> Vec<(VolumeInfo, i64)> {
+    /// Every saved index.
+    pub(crate) fn saved(&self) -> Vec<Saved> {
         let dir = self
             .dir
             .as_ref()
@@ -129,7 +137,12 @@ impl Store {
                 // One that is open cannot be replaced.
                 let _file = slot.as_ref().map(|slot| slot.file.lock());
                 let header = header_of(&path)?;
-                Some((volume_of(&header), header.saved_ft))
+                let volume = volume_of(&header);
+                Some(Saved {
+                    saved_ft: header.saved_ft,
+                    place: self.place(volume.clone(), header.volume.total_bytes)?,
+                    volume,
+                })
             })
             .collect()
     }
