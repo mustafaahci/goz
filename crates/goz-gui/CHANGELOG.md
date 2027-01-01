@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-01
+
 ### Added
 
 - exFAT and FAT32 volumes, off by default: gozd reads every folder once, then follows changes as they happen, and saves the index so that a restart or a disk plugged in again answers at once. Options → Indexes → FAT Volumes, or `goz --config` and `goz --volumes`, choose which volumes (fixed, removable, single ones, or only some folders of one), rescan, pause or forget one, and set a rescan interval and low disk priority.
@@ -68,7 +70,8 @@ The first release: a native Windows front end for [goz](https://github.com/musta
 - Settings in `%APPDATA%\goz-gui`, or beside the exe for portable use (a `goz-gui.ini` there with `app_data=0`).
 - With gozd v0.7.0 or newer: live results from gozd's change notifications instead of polling; Date Created, Date Accessed, Attributes and Date Recently Changed columns and sorting by them; folder sizes; Options → Indexes; and Everything 1.5's search syntax (OR, NOT, groups, modifiers, macros), with `content:` terms anywhere in it.
 
-[Unreleased]: https://github.com/mustafaahci/goz/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/mustafaahci/goz/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/mustafaahci/goz/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/mustafaahci/goz/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/mustafaahci/goz/compare/goz-gui-v0.2.0...v0.8.0
 [0.2.0]: https://github.com/mustafaahci/goz/compare/goz-gui-v0.1.0...goz-gui-v0.2.0
