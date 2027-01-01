@@ -743,7 +743,8 @@ pub struct WalkInfo {
     /// When the index was last saved to a file, a FILETIME; `None` when it is
     /// in none.
     pub saved_ft: Option<i64>,
-    /// The read of every folder waits for [`VolumeChange::Resume`].
+    /// The read of every folder waits for [`VolumeChange::Resume`]: the one
+    /// under way, or the next.
     pub paused: bool,
 }
 

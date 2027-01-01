@@ -981,7 +981,7 @@ impl WalkTail<'_> {
             None => (0, 0),
         };
         (walk.read_folders, walk.of_folders) = (read as u64, of as u64);
-        walk.paused = of != 0 && self.state.paused.load(Ordering::Relaxed);
+        walk.paused = self.state.paused.load(Ordering::Relaxed);
     }
 }
 
@@ -2006,8 +2006,6 @@ mod tests {
         let scanned = || v.state.walk.lock().scanned_ft;
         let first = scanned();
         v.state.paused.store(true, Ordering::Relaxed);
-        std::thread::sleep(IDLE_POLL * 2);
-        v.state.rescan_asked.store(true, Ordering::Release);
         let until = |what: &str, done: &dyn Fn() -> bool| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !done() {
@@ -2015,7 +2013,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        until("the read waits", &|| v.state.walk.lock().paused);
+        until("a pause shows with nothing to read", &|| {
+            v.state.walk.lock().paused
+        });
+        v.state.rescan_asked.store(true, Ordering::Release);
+        until("the read waits", &|| v.state.walk.lock().of_folders != 0);
         fs::write(v.dir.join("new.txt"), "1").unwrap();
         until("a change is followed", &|| v.indexed() == v.on_disk());
         assert_eq!((v.phase(), scanned()), (VolumePhase::Rescanning, first));

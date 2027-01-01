@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Options → Indexes → FAT Volumes: applying any change on the page also set "Check all folders every" from 0 (only when needed) to 1, so every folder was read again each hour. If yours says 1 and you did not choose it, set it back to 0.
 - The same page showed the settings from before Apply when its own refresh was under way, and the next Apply then put them back.
 - The same page lost what was set but not applied yet when gozd did not answer once.
+- Pausing an exFAT or FAT32 volume while none of its folders were being read kept later reads from starting without saying so. goz-gui now offers Pause only during a read, and the page and `goz --status` show a pause.
 - A very large `fat_rescan_hours` made gozd read every folder without end.
 
 ## [0.10.0] - 2027-01-01

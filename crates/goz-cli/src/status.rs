@@ -77,8 +77,13 @@ fn volume(out: &mut String, v: &VolumeStatus) {
         let paused = if w.paused { " (paused)" } else { "" };
         let read = match (w.of_folders, w.scanned_ft) {
             (0, Some(_)) => format!(
-                "every folder read in {:.1} s, then followed by change notifications",
-                w.scan_ms as f64 / 1e3
+                "every folder read in {:.1} s, then followed by change notifications{}",
+                w.scan_ms as f64 / 1e3,
+                if w.paused {
+                    "; reading them again is paused"
+                } else {
+                    ""
+                }
             ),
             (0, None) => "reading every folder".to_string(),
             // The first read does not know how many there are.

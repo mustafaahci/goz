@@ -134,7 +134,7 @@ goz --volumes exclude X:                     # never this one; its saved index i
 goz --volumes auto X:                        # as the options say
 goz --volumes only X: "DCIM" "Work\2026"     # only these folders and what is in them
 goz --volumes rescan X:                      # read every folder again
-goz --volumes pause X:                       # stop that read for now; changes are still followed
+goz --volumes pause X:                       # no reading of every folder until resume; changes are still followed
 goz --volumes resume X:
 goz --volumes forget X:                      # delete the saved index
 ```

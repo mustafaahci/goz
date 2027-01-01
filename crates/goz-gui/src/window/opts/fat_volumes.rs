@@ -517,7 +517,9 @@ impl Page for FatVolumes {
         let idle = !lock(&self.requests).waiting();
         let walk = volume.as_ref().and_then(|v| v.status.as_ref()?.walk);
         enable(page, RESCAN, idle && walk.is_some());
-        enable(page, PAUSE, idle && walk.is_some());
+        // With nothing being read there is nothing to pause.
+        let pauses = walk.is_some_and(|w| w.paused || w.of_folders != 0);
+        enable(page, PAUSE, idle && pauses);
         let paused = walk.is_some_and(|w| w.paused);
         let label = if paused { "Re&sume" } else { "&Pause" };
         let label = crate::text::tr(label);
