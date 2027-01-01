@@ -13,8 +13,11 @@ use std::sync::{Arc, LazyLock};
 use goz_core::index::{Columns, FrnMap, NTFS_ROOT_FRN, VolumeIndex, WALK_ROOT_FRN};
 use goz_core::proto::WalkInfo;
 use goz_core::types::{EntryIdx, VolumePhase};
+use goz_winfs::VolumeInfo;
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use tokio::sync::watch;
+
+use crate::saved_index;
 
 /// Counts the changes published by every volume, and the volumes found and
 /// removed: what a `Watch` waits on. One for the process, so a volume needs
@@ -59,6 +62,10 @@ pub(crate) struct VolumeState {
     pub kind: VolumeKind,
     /// The filesystem's name as Windows gives it.
     pub filesystem: String,
+    /// The serial number and the label of a walked volume as it was found; 0
+    /// and empty for another.
+    pub serial: u32,
+    pub label: String,
     /// Builds of a walked volume's index so far: what sets the ids of one
     /// apart from those of the next.
     pub walks: AtomicU16,
@@ -68,6 +75,10 @@ pub(crate) struct VolumeState {
     /// index it finds; 0 when that index is not to be used. A tail that
     /// panicked may have left a change half made.
     pub walk_next_id: AtomicU64,
+    /// Where a walked volume's index is saved, known once its tail started.
+    pub saved: Mutex<Option<saved_index::Place>>,
+    /// The generation of the index the saved file holds.
+    pub saved_generation: AtomicU64,
     pub index: RwLock<VolumeIndex>,
     pub phase: RwLock<VolumePhase>,
     /// Whether the index's last build left sizes and dates unread (the
@@ -109,12 +120,14 @@ pub(crate) struct ColumnBuild {
 
 impl VolumeState {
     /// A volume just found, without an MFT: as [`Self::found`], to be walked.
-    pub(crate) fn found_walked(guid: String, mounts: Vec<String>, filesystem: String) -> Self {
+    pub(crate) fn found_walked(vol: &VolumeInfo) -> Self {
         Self {
             kind: VolumeKind::Walked,
-            filesystem,
+            filesystem: vol.filesystem.clone(),
+            serial: vol.serial,
+            label: vol.label.clone(),
             index: RwLock::new(VolumeIndex::new(WALK_ROOT_FRN, FrnMap::sparse())),
-            ..Self::found(guid, mounts)
+            ..Self::found(vol.guid_path.clone(), vol.mounts.clone())
         }
     }
 
@@ -127,9 +140,13 @@ impl VolumeState {
             mounts,
             kind: VolumeKind::Ntfs,
             filesystem: "NTFS".into(),
+            serial: 0,
+            label: String::new(),
             walks: AtomicU16::new(0),
             walk: Mutex::new(WalkInfo::default()),
             walk_next_id: AtomicU64::new(0),
+            saved: Mutex::new(None),
+            saved_generation: AtomicU64::new(u64::MAX),
             index: RwLock::new(VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse())),
             phase: RwLock::new(VolumePhase::Bootstrapping),
             metadata_pending: RwLock::new(false),

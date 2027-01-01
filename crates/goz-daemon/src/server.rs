@@ -1211,6 +1211,10 @@ fn set_config(
             if before.index_fat_volumes != now.index_fat_volumes {
                 crate::supervisor::list_volumes_now();
             }
+            let saved = |c: &goz_core::proto::IndexConfig| c.index_fat_volumes && c.save_fat_index;
+            if saved(&before) && !saved(&now) {
+                crate::saved_index::store().forget_all();
+            }
             Response::Config(now)
         }
         Err(e) => Response::Error {
@@ -1764,7 +1768,7 @@ mod tests {
     use goz_core::usn::record::{
         FILE_ATTRIBUTE_DIRECTORY, ParsedUsnRecord, USN_REASON_FILE_CREATE,
     };
-    use parking_lot::{Mutex, RwLock};
+    use parking_lot::RwLock;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -1791,23 +1795,12 @@ mod tests {
     }
 
     fn volume(mount: &str, index: VolumeIndex, phase: VolumePhase) -> Arc<VolumeState> {
+        let guid = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".to_string();
         Arc::new(VolumeState {
-            guid: r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".to_string(),
-            mounts: vec![mount.to_string()],
-            kind: crate::volume_state::VolumeKind::Ntfs,
-            filesystem: "NTFS".to_string(),
-            walks: Default::default(),
-            walk: Default::default(),
-            walk_next_id: std::sync::atomic::AtomicU64::new(0),
             index: RwLock::new(index),
             phase: RwLock::new(phase),
-            metadata_pending: RwLock::new(false),
-            journal_max_bytes: RwLock::new(None),
             indexed: AtomicBool::new(true),
-            scope_cache: Mutex::new(None),
-            published_generation: std::sync::atomic::AtomicU64::new(0),
-            column_build: Mutex::new(Default::default()),
-            tailless_columns: std::sync::atomic::AtomicBool::new(false),
+            ..VolumeState::found(guid, vec![mount.to_string()])
         })
     }
 
@@ -3289,11 +3282,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("goz-by-path-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub").join("here.txt"), "x").unwrap();
-        let vol = VolumeState::found_walked(
-            format!(r"\\?\{}\", dir.display()),
-            vec![r"X:\".into()],
-            "exFAT".into(),
-        );
+        let vol = VolumeState::found_walked(&goz_winfs::VolumeInfo {
+            guid_path: format!(r"\\?\{}\", dir.display()),
+            mounts: vec![r"X:\".into()],
+            filesystem: "exFAT".into(),
+            ..Default::default()
+        });
         let mut id = 1;
         let mut list = |folder: Frn, names: &[(&str, u32)]| {
             let entries: Vec<ListedEntry> = names

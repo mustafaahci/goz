@@ -27,8 +27,8 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DeleteFileW,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers,
     GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     OPEN_EXISTING, READ_CONTROL, WriteFile,
 };
@@ -287,7 +287,7 @@ impl NewFile {
                 0,
                 &attributes,
                 CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
                 ptr::null_mut(),
             )
         };
@@ -301,7 +301,8 @@ impl NewFile {
         })
     }
 
-    /// Adds `bytes`, less than 4 GiB of them, to the file.
+    /// Adds `bytes`, less than 4 GiB of them, to the file. They are on the
+    /// disk when this returns, so [`Self::commit`] has little left to wait for.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), WinError> {
         let Some(file) = &self.file else {
             return Ok(());

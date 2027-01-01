@@ -79,6 +79,12 @@ pub(crate) fn current() -> IndexConfig {
         .map_or_else(IndexConfig::default, ConfigStore::get)
 }
 
+/// The folder the options are kept in; `None` in a process that never loaded
+/// them, and has nothing of the daemon's to keep either.
+pub(crate) fn dir() -> Option<&'static Path> {
+    STORE.get()?.path.as_deref()?.parent()
+}
+
 /// The optional columns the options switch on.
 pub(crate) fn wanted_columns() -> Columns {
     Columns::of_config(&current())

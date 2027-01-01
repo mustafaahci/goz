@@ -20,6 +20,10 @@
 //! No index lock is held across disk I/O: a listing runs with none and is
 //! applied under a short write lock.
 //!
+//! A complete index is saved now and then (see [`crate::saved_index`]). A
+//! volume found again starts from that: it is searchable at once, flagged
+//! incomplete until every folder has been read again into it, as after a loss.
+//!
 //! Folders are followed without a check for reparse points, which these
 //! filesystems do not have.
 
@@ -33,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use goz_core::dir_list;
+use goz_core::index::saved::VolumeIdentity;
 use goz_core::index::{
     Column, Columns, FrnMap, ListedEntry, ListingOutcome, StatInfo, VolumeIndex, WALK_ROOT_FRN,
 };
@@ -41,9 +46,11 @@ use goz_core::treesync::{Listing, Timing, TreeSync};
 use goz_core::types::VolumePhase;
 use goz_core::wtf8;
 use goz_winfs::{DirList, DirWatch, ListRead, WatchRead};
+use parking_lot::MutexGuard;
 
 use crate::local_clock::now_filetime;
 use crate::pulse::TailPulse;
+use crate::saved_index::{self, Loaded, Place, Store};
 use crate::tail::{self, TailHandle};
 use crate::volume_state::{ColumnBuild, VolumeState};
 
@@ -97,16 +104,29 @@ const NEW_NAME_WAIT: Duration = Duration::from_millis(100);
 /// next one, started after the listing, gives all that Windows held.
 const MOST_READS: usize = 8;
 
-/// Starts the tail of a walked volume. It first reads every folder: into a new
-/// index when the volume was just found, into the one it has when its last
-/// tail stopped, so that what cannot be read now is not lost.
+/// How often an index that changed is saved, besides after each read of every
+/// folder and once its volume is let go of. What changes in between is found
+/// again by the read after a start.
+const SAVE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Starts the tail of a walked volume. It first reads every folder: into the
+/// index its last tail left, or the one saved to a file, so that what cannot
+/// be read now is not lost, or else into a new one.
 pub(crate) fn spawn(state: Arc<VolumeState>) -> io::Result<TailHandle> {
     let mount = state.mount_prefix().to_string();
     // The volume's own path rather than a drive letter: that can change, and
     // the `\\?\` form lets a path be as long as it likes.
     let root = state.guid.clone();
     tail::spawn_thread(mount, move |stop, pulse| {
-        run(&state, &root, stop, pulse, crate::config::wanted_columns);
+        let store = saved_index::store();
+        run(
+            &state,
+            &root,
+            stop,
+            pulse,
+            crate::config::wanted_columns,
+            store,
+        );
     })
 }
 
@@ -118,6 +138,7 @@ fn run(
     stop: &AtomicBool,
     pulse: &TailPulse,
     columns: impl Fn() -> Columns,
+    store: &Store,
 ) {
     let failed = |what: &str, e: &dyn std::fmt::Display| {
         tracing::warn!(volume = %state.mount_prefix(), error = %e, "{what}; its tail is stopping");
@@ -128,11 +149,50 @@ fn run(
     } else {
         VolumePhase::Bootstrapping
     };
+    let build = state.walks.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let place = match place_of(state, root, store) {
+        Ok(place) => place,
+        Err(e) => return failed("the volume's size cannot be read", &e),
+    };
+    state.saved.lock().clone_from(&place);
+    let go_on = || {
+        pulse.beat();
+        !stop.load(Ordering::Relaxed)
+    };
+    // The lock comes before the first change to the index, whichever way this
+    // goes: the one left in memory may be on its way to the file.
+    let file = place.as_ref().map(|p| p.lock(go_on));
+    if let Some(None) = file {
+        return; // stopped
+    }
+    // Set again by a tail that ends; one that panics never gets there.
+    let next_id = state.walk_next_id.swap(0, Ordering::AcqRel);
+    let loaded = match (&place, file.flatten()) {
+        (Some(place), Some(file)) if next_id == 0 => {
+            load(place, &file, state, build, columns(), go_on)
+        }
+        _ => None,
+    };
+    let unused = || state.walk_next_id.store(next_id, Ordering::Release);
+    if stop.load(Ordering::Relaxed) {
+        return unused();
+    }
     let watch = match DirWatch::open(root, WATCH_BUFFER) {
         Ok(watch) => watch,
-        Err(e) => return failed("the volume cannot be watched for changes", &e),
+        Err(e) => {
+            unused();
+            return failed("the volume cannot be watched for changes", &e);
+        }
     };
-    let build = state.walks.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    // Since it was found, or since the file was loaded, another card may have
+    // been put in its reader.
+    if state.serial != 0 && goz_winfs::volume_serial(root).ok() != Some(state.serial) {
+        unused();
+        return failed(
+            "the volume is another one now",
+            &"its serial number differs",
+        );
+    }
     let mut tail = WalkTail {
         state,
         root: root.encode_utf16().collect(),
@@ -146,9 +206,13 @@ fn run(
         asked_mounted: None,
         gave_way: None,
         waited_for: false,
+        all_read: false,
+        next_save: Instant::now() + SAVE_EVERY,
     };
-    // Set again by a tail that ends; one that panics never gets there.
-    let next_id = state.walk_next_id.swap(0, Ordering::AcqRel);
+    let next_id = match loaded {
+        Some(loaded) => serve(state, loaded),
+        None => next_id,
+    };
     if next_id != 0 {
         tail.reading_all = Some(Instant::now());
         tail.sync = TreeSync::resume(&state.index.read(), build, next_id, TIMING, 0);
@@ -165,6 +229,66 @@ fn run(
     if let Err(e) = ended {
         failed("the volume can no longer be watched for changes", &e);
     }
+}
+
+/// Where the index of the volume at `root` is saved; `None` when none is.
+fn place_of(
+    state: &VolumeState,
+    root: &str,
+    store: &Store,
+) -> Result<Option<Place>, goz_winfs::WinError> {
+    Ok(store.place(VolumeIdentity {
+        guid: state.guid.clone(),
+        serial: state.serial,
+        total_bytes: goz_winfs::volume_total_bytes(root)?,
+        filesystem: state.filesystem.clone(),
+    }))
+}
+
+/// The saved index, ready to be served.
+fn load(
+    place: &Place,
+    file: &MutexGuard<'_, ()>,
+    state: &VolumeState,
+    build: u16,
+    columns: Columns,
+    go_on: impl FnMut() -> bool,
+) -> Option<Loaded> {
+    let mut loaded = place.load(file, build, columns, go_on)?;
+    let index = &mut loaded.index;
+    // No file has it, and no listing ever gives it: it counts from now.
+    if columns.contains(Column::RecentChange) {
+        index.settle_column(Column::RecentChange);
+    }
+    index.optimize_storage();
+    crate::folder_sizes::on_build(index, false);
+    state.column_build.lock().building = columns.minus(index.settled_columns());
+    Some(loaded)
+}
+
+/// Serves a saved index, and returns the next id for it. What it says is as
+/// old as the file, so the volume is not live.
+fn serve(state: &VolumeState, loaded: Loaded) -> u64 {
+    let scanned_ft = loaded.header.scanned_ft;
+    state.walk.lock().scanned_ft = (scanned_ft != 0).then_some(scanned_ft);
+    tail::install_index(state, loaded.index, false, None, VolumePhase::Rescanning);
+    let generation = state.index.read().generation();
+    state.saved_generation.store(generation, Ordering::Release);
+    // SAFETY: mi_collect takes no pointers and is safe from any thread.
+    unsafe { libmimalloc_sys::mi_collect(true) };
+    loaded.next_id
+}
+
+/// What one buffer of the watch said; the error is why its changes are lost.
+type Changes = Result<Vec<Change>, String>;
+
+/// The next buffer of changes, `None` when none came within `wait`.
+fn read_changes(watch: &mut DirWatch, wait: Duration) -> Result<Option<Changes>> {
+    Ok(match watch.poll(wait)? {
+        WatchRead::Idle => None,
+        WatchRead::Changes(buf) => Some(notify::parse(buf).map_err(|e| e.to_string())),
+        WatchRead::Overflow => Some(Err("more came than its buffer holds".to_string())),
+    })
 }
 
 /// The index a step works on: one being built, which nothing else sees, or the
@@ -205,6 +329,10 @@ struct WalkTail<'a> {
     /// Somebody waited for the last folder to be closed, and has not been seen
     /// to go on.
     waited_for: bool,
+    /// Every folder has been read since the index was last saved.
+    all_read: bool,
+    /// When an index that changed is saved all the same.
+    next_save: Instant,
 }
 
 /// How reading a folder ended.
@@ -307,8 +435,68 @@ impl WalkTail<'_> {
                 self.log_read("every folder read again");
             }
             self.publish_status();
+            self.save_if_due(&mut index)?;
         }
         Ok(())
+    }
+
+    /// Saves the index when it is time to and it changed. The changes that
+    /// come meanwhile are held back: the index must stay as it is, and the
+    /// watch has room for only so many.
+    fn save_if_due(&mut self, index: &mut impl IndexAccess) -> Result<()> {
+        let now = Instant::now();
+        if !self.all_read && (now < self.next_save || self.phase() != VolumePhase::Live) {
+            return Ok(());
+        }
+        self.all_read = false;
+        self.next_save = now + SAVE_EVERY;
+        let Some(place) = self.place_to_save() else {
+            return Ok(());
+        };
+        let mut held = Vec::new();
+        let mut watched = Ok(());
+        let (watch, pulse, stop) = (&mut self.watch, self.pulse, self.stop);
+        let mut go_on = || {
+            pulse.beat();
+            for _ in 0..MOST_READS {
+                match read_changes(watch, Duration::ZERO) {
+                    Ok(Some(changes)) => held.push(changes),
+                    Ok(None) => break,
+                    Err(e) => {
+                        watched = Err(e);
+                        return false;
+                    }
+                }
+            }
+            !stop.load(Ordering::Relaxed)
+        };
+        let saved = match place.lock(&mut go_on) {
+            Some(file) => place.save(&file, self.state, go_on).map(drop),
+            None => Ok(()),
+        };
+        if let Err(e) = saved {
+            tracing::warn!(volume = %self.state.mount_prefix(), error = %e, "the index cannot be saved; trying again later");
+        }
+        watched?;
+        for changes in held {
+            self.take_in(index, changes);
+        }
+        Ok(())
+    }
+
+    /// Where to save the index now; `None` when it is saved already, or not to
+    /// be.
+    fn place_to_save(&self) -> Option<Place> {
+        let mut saved = self.state.saved.lock();
+        let place = saved.as_mut()?;
+        if !place.wanted() {
+            // Saving was switched off and on again, and the file is gone.
+            *place = place.again();
+            self.state
+                .saved_generation
+                .store(u64::MAX, Ordering::Release);
+        }
+        (place.wanted() && saved_index::is_unsaved(self.state)).then(|| place.clone())
     }
 
     /// Reads the next folder due and applies what it holds; `None` when none
@@ -398,12 +586,15 @@ impl WalkTail<'_> {
     /// Hands one buffer of changes to [`TreeSync`]; `false` when none came
     /// within `wait`.
     fn take_changes(&mut self, index: &mut impl IndexAccess, wait: Duration) -> Result<bool> {
-        let changes = match self.watch.poll(wait)? {
-            WatchRead::Idle => return Ok(false),
-            WatchRead::Changes(buf) => notify::parse(buf).map_err(|e| e.to_string()),
-            WatchRead::Overflow => Err("more came than its buffer holds".to_string()),
+        let Some(changes) = read_changes(&mut self.watch, wait)? else {
+            return Ok(false);
         };
         self.pulse.beat();
+        self.take_in(index, changes);
+        Ok(true)
+    }
+
+    fn take_in(&mut self, index: &mut impl IndexAccess, changes: Changes) {
         let now = self.now();
         match changes {
             Ok(changes) => {
@@ -418,7 +609,6 @@ impl WalkTail<'_> {
                 tracing::warn!(volume = %self.state.mount_prefix(), why, "changes were lost; every folder will be read again");
             }
         }
-        Ok(true)
     }
 
     /// Reports again, by its long name, a change that named a folder by its
@@ -625,6 +815,7 @@ impl WalkTail<'_> {
             let mut walk = self.state.walk.lock();
             walk.scanned_ft = Some(now_filetime());
             walk.scan_ms = began.elapsed().as_millis() as u64;
+            self.all_read = true;
         }
     }
 
@@ -802,6 +993,9 @@ mod tests {
         dir: PathBuf,
         state: Arc<VolumeState>,
         tail: Option<TailHandle>,
+        /// Where its index is saved, and the folder that is in.
+        store: Arc<Store>,
+        saved: PathBuf,
     }
 
     impl Volume {
@@ -817,19 +1011,45 @@ mod tests {
             fs::write(dir.join("docs").join("deep").join("inner.txt"), "12345").unwrap();
             fs::write(dir.join("docs").join("a.txt"), "1").unwrap();
             let root = format!(r"\\?\{}\", dir.display());
-            let state = VolumeState::found_walked(root, vec![r"X:\".into()], "exFAT".into());
+            let saved = dir.with_extension("saved");
             Self {
                 dir,
-                state: Arc::new(state),
+                state: Self::found(&root),
                 tail: None,
+                store: Arc::new(Store::new(Some(saved.join("index")), || true)),
+                saved,
             }
+        }
+
+        fn found(root: &str) -> Arc<VolumeState> {
+            Arc::new(VolumeState::found_walked(&goz_winfs::VolumeInfo {
+                guid_path: root.into(),
+                mounts: vec![r"X:\".into()],
+                filesystem: "exFAT".into(),
+                ..Default::default()
+            }))
+        }
+
+        /// Stops the tail and finds the volume anew, as after a start of gozd.
+        fn restart(&mut self) {
+            self.tail.take().unwrap().shutdown();
+            saved_index::save_what_is_left(&self.state);
+            self.state = Self::found(&self.state.guid);
+        }
+
+        fn saved_files(&self) -> Vec<PathBuf> {
+            let files = fs::read_dir(self.saved.join("index")).into_iter().flatten();
+            let paths = files.map(|f| f.unwrap().path());
+            paths
+                .filter(|p| p.extension().unwrap() == saved_index::EXTENSION)
+                .collect()
         }
 
         /// Starts a tail that follows the columns `columns` says.
         fn start(&mut self, columns: impl Fn() -> Columns + Send + 'static) {
-            let state = self.state.clone();
+            let (state, store) = (self.state.clone(), self.store.clone());
             let tail = tail::spawn_thread("X:\\".into(), move |stop, pulse| {
-                run(&state, &state.guid, stop, pulse, columns);
+                run(&state, &state.guid, stop, pulse, columns, &store);
             });
             self.tail = Some(tail.unwrap());
         }
@@ -903,6 +1123,7 @@ mod tests {
                 tail.shutdown();
             }
             let _ = fs::remove_dir_all(&self.dir);
+            let _ = fs::remove_dir_all(&self.saved);
         }
     }
 
@@ -926,6 +1147,8 @@ mod tests {
             asked_mounted: None,
             gave_way: None,
             waited_for: false,
+            all_read: false,
+            next_save: Instant::now() + SAVE_EVERY,
         }
     }
 
@@ -975,6 +1198,161 @@ mod tests {
         }
         v.settle();
         assert_eq!(v.state.index.read().head_of(before), None);
+    }
+
+    /// A volume found again is searchable as it was saved, and says that this
+    /// may be old until it has been read again.
+    #[test]
+    fn a_saved_index_is_served_until_the_volume_has_been_read() {
+        let mut v = Volume::new();
+        v.start(|| Columns::NONE);
+        v.settle();
+        fs::write(v.dir.join("new.txt"), "x").unwrap();
+        v.settle();
+        v.restart();
+        let was = v.on_disk();
+
+        let docs = v.dir.join("docs");
+        fs::remove_file(v.dir.join("new.txt")).unwrap();
+        fs::write(docs.join("later.txt"), "123").unwrap();
+        fs::write(docs.join("a.txt"), "longer").unwrap();
+        // The steps of `run`, to look at what is served between them.
+        let (stop, pulse) = (AtomicBool::new(false), TailPulse::new());
+        let place = place_of(&v.state, &v.state.guid, &v.store)
+            .unwrap()
+            .unwrap();
+        let file = place.lock(|| true).unwrap();
+        let loaded = load(&place, &file, &v.state, 1, Columns::NONE, || true).unwrap();
+        drop(file);
+        let next_id = serve(&v.state, loaded);
+        assert_eq!(v.indexed(), was);
+        assert_eq!(v.phase(), VolumePhase::Rescanning);
+        assert!(v.state.walk.lock().scanned_ft.is_some());
+        let mut tail = tail_of(&v, &stop, &pulse, WATCH_BUFFER);
+        tail.sync = TreeSync::resume(&v.state.index.read(), 1, next_id, TIMING, 0);
+        tail.reading_all = Some(Instant::now());
+        assert_eq!(tail.phase(), VolumePhase::Rescanning);
+        drop(tail);
+
+        v.state = Volume::found(&v.state.guid);
+        v.start(|| Columns::NONE);
+        v.settle();
+        assert_eq!(v.saved_files().len(), 1);
+    }
+
+    /// Nothing is written for a volume that did not change, and a file that is
+    /// no good is as none.
+    #[test]
+    fn a_saved_index_is_replaced_only_by_a_newer_one() {
+        let mut v = Volume::new();
+        v.start(|| Columns::NONE);
+        v.settle();
+        v.restart();
+        let files = v.saved_files();
+        let [file] = &files[..] else {
+            panic!("{files:?}");
+        };
+        let first = fs::read(file).unwrap();
+        v.start(|| Columns::NONE);
+        v.settle();
+        v.restart();
+        assert_eq!(fs::read(file).unwrap(), first);
+
+        for bad in [&b"noise"[..], &first[..first.len() / 2]] {
+            fs::write(file, bad).unwrap();
+            v.start(|| Columns::NONE);
+            v.settle();
+            v.restart();
+            assert!(fs::read(file).unwrap().len() >= first.len());
+        }
+    }
+
+    /// An index that changed is saved now and then while it is followed.
+    #[test]
+    fn a_changed_index_is_saved_when_it_is_time() {
+        let v = Volume::new();
+        let (stop, pulse) = (AtomicBool::new(false), TailPulse::new());
+        *v.state.saved.lock() = place_of(&v.state, &v.state.guid, &v.store).unwrap();
+        let mut tail = tail_of(&v, &stop, &pulse, WATCH_BUFFER);
+        assert!(tail.build(Columns::NONE).unwrap());
+        let mut index = tail.state;
+        tail.save_if_due(&mut index).unwrap();
+        assert!(!saved_index::is_unsaved(&v.state), "after the first read");
+
+        while tail
+            .take_changes(&mut index, Duration::from_millis(300))
+            .unwrap()
+        {}
+        fs::remove_file(v.dir.join("docs").join("a.txt")).unwrap();
+        tail.drain(&mut index, Duration::from_secs(5)).unwrap();
+        assert!(saved_index::is_unsaved(&v.state));
+        tail.save_if_due(&mut index).unwrap();
+        assert!(saved_index::is_unsaved(&v.state), "not yet");
+
+        // What happens while it is written is held back, and then not lost.
+        let held = fs::read_dir(v.dir.join("docs")).unwrap().count();
+        fs::create_dir(v.dir.join("papers")).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        tail.next_save = Instant::now();
+        tail.save_if_due(&mut index).unwrap();
+        assert!(!saved_index::is_unsaved(&v.state));
+        while tail.step(&mut index, 1).unwrap().is_some() || tail.sync.pending_folders() > 0 {}
+        assert_eq!(v.indexed(), v.on_disk());
+        assert_eq!(held, 1);
+    }
+
+    /// What was deleted for good stays so, though the index was on its way to
+    /// the file, and a tail started later may save it again.
+    #[test]
+    fn a_forgotten_index_is_not_brought_back() {
+        let mut v = Volume::new();
+        v.start(|| Columns::NONE);
+        v.settle();
+        v.tail.take().unwrap().shutdown();
+        v.state.saved_generation.store(u64::MAX, Ordering::Release);
+        let place = v.state.saved.lock().clone().unwrap();
+        std::thread::scope(|scope| {
+            let file = place.lock(|| true).unwrap();
+            let mut forgets = false;
+            let saved = place.save(&file, &v.state, || {
+                if !forgets {
+                    scope.spawn(|| place.forget());
+                    while place.wanted() {
+                        std::thread::yield_now();
+                    }
+                    forgets = true;
+                }
+                true
+            });
+            assert_eq!(saved.unwrap(), saved_index::Save::Left);
+            drop(file);
+        });
+        assert!(v.saved_files().is_empty());
+        saved_index::save_what_is_left(&v.state);
+        assert!(v.saved_files().is_empty());
+
+        v.state = Volume::found(&v.state.guid);
+        v.start(|| Columns::NONE);
+        v.settle();
+        v.restart();
+        assert_eq!(v.saved_files().len(), 1);
+        v.store.forget_all();
+        assert!(v.saved_files().is_empty());
+    }
+
+    /// A panic leaves an index that may be half changed: it is not saved.
+    #[test]
+    fn what_a_panic_left_is_not_saved() {
+        let mut v = Volume::new();
+        v.start(|| Columns::NONE);
+        v.settle();
+        v.tail.take().unwrap().shutdown();
+        v.store.forget_all();
+        *v.state.saved.lock() = place_of(&v.state, &v.state.guid, &v.store).unwrap();
+        v.state.saved_generation.store(u64::MAX, Ordering::Release);
+        v.state.walk_next_id.store(0, Ordering::Release);
+        saved_index::save_what_is_left(&v.state);
+        assert!(v.saved_files().is_empty());
     }
 
     /// A folder nobody may read keeps a volume from claiming to be complete,

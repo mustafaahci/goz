@@ -140,6 +140,9 @@ pub struct IndexConfig {
     /// Index fixed exFAT and FAT32 volumes too. Not one of Everything's
     /// names.
     pub index_fat_volumes: bool,
+    /// Keep the index of such a volume in a file, so that it can be searched
+    /// at once after a start. Not one of Everything's names.
+    pub save_fat_index: bool,
 }
 
 impl Default for IndexConfig {
@@ -159,13 +162,14 @@ impl Default for IndexConfig {
             fast_attributes_sort: false,
             fast_extension_sort: false,
             index_fat_volumes: false,
+            save_fat_index: true,
         }
     }
 }
 
 /// Every option's key, Everything's spelling, in the order the options
 /// page lists them.
-pub const CONFIG_KEYS: [&str; 12] = [
+pub const CONFIG_KEYS: [&str; 13] = [
     "index_folder_size",
     "index_date_created",
     "fast_date_created_sort",
@@ -178,6 +182,7 @@ pub const CONFIG_KEYS: [&str; 12] = [
     "fast_date_modified_sort",
     "fast_extension_sort",
     "index_fat_volumes",
+    "save_fat_index",
 ];
 
 impl IndexConfig {
@@ -210,6 +215,7 @@ impl IndexConfig {
             "fast_attributes_sort" => &mut self.fast_attributes_sort,
             "fast_extension_sort" => &mut self.fast_extension_sort,
             "index_fat_volumes" => &mut self.index_fat_volumes,
+            "save_fat_index" => &mut self.save_fat_index,
             _ => return None,
         })
     }
@@ -255,6 +261,8 @@ pub struct ConfigChange {
     pub fast_extension_sort: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_fat_volumes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_fat_index: Option<bool>,
 }
 
 impl ConfigChange {
@@ -281,6 +289,7 @@ impl ConfigChange {
             "fast_attributes_sort" => &mut self.fast_attributes_sort,
             "fast_extension_sort" => &mut self.fast_extension_sort,
             "index_fat_volumes" => &mut self.index_fat_volumes,
+            "save_fat_index" => &mut self.save_fat_index,
             _ => return None,
         })
     }
@@ -757,7 +766,8 @@ mod tests {
     }
 
     /// GetConfig, SetConfig and Config round-trip; a SetConfig names only
-    /// the options it changes, and the defaults are Everything's.
+    /// the options it changes, and the defaults are Everything's, goz's own
+    /// option to save indexes apart.
     #[test]
     fn config_requests_round_trip_with_everythings_names() {
         rt_request(&Request::GetConfig);
@@ -785,7 +795,8 @@ mod tests {
             [
                 "index_folder_size",
                 "fast_size_sort",
-                "fast_date_modified_sort"
+                "fast_date_modified_sort",
+                "save_fat_index"
             ]
         );
         let changed = defaults.with(&change);

@@ -102,25 +102,7 @@ fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
     // SAFETY: `guid_ptr` points to the NUL-terminated volume GUID path.
     let drive_type = unsafe { GetDriveTypeW(guid_ptr) };
 
-    let (mut fs_name, mut label, mut serial) = ([0u16; 32], [0u16; 64], 0);
-    // SAFETY: `guid_ptr` is NUL-terminated; both buffers hold as many wide
-    // chars as is said; the other out params are null (not wanted).
-    let ok = unsafe {
-        GetVolumeInformationW(
-            guid_ptr,
-            label.as_mut_ptr(),
-            label.len() as u32,
-            &mut serial,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            fs_name.as_mut_ptr(),
-            fs_name.len() as u32,
-        )
-    };
-    let (filesystem, serial, label) = match ok {
-        0 => (String::new(), 0, String::new()),
-        _ => (from_wide_nul(&fs_name), serial, from_wide_nul(&label)),
-    };
+    let (filesystem, serial, label) = filesystem_of(guid_wide).unwrap_or_default();
 
     let mounts = query_mount_points(guid_ptr);
 
@@ -133,6 +115,35 @@ fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
         serial,
         label,
     }
+}
+
+/// The filesystem's name, serial number and label of the volume whose
+/// NUL-terminated GUID path is `guid_wide`.
+fn filesystem_of(guid_wide: &[u16]) -> Result<(String, u32, String), WinError> {
+    let (mut fs_name, mut label, mut serial) = ([0u16; 32], [0u16; 64], 0);
+    // SAFETY: the path is NUL-terminated; both buffers hold as many wide
+    // chars as is said; the other out params are null (not wanted).
+    let ok = unsafe {
+        GetVolumeInformationW(
+            guid_wide.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            &mut serial,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetVolumeInformationW"));
+    }
+    Ok((from_wide_nul(&fs_name), serial, from_wide_nul(&label)))
+}
+
+/// The serial number of the volume `guid_path` names now.
+pub fn volume_serial(guid_path: &str) -> Result<u32, WinError> {
+    filesystem_of(&to_wide_nul(guid_path)).map(|(_, serial, _)| serial)
 }
 
 /// Resolves a volume's mount points (drive letters + mounted folders). The API

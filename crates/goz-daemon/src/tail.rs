@@ -1375,26 +1375,15 @@ mod tests {
     }
 
     fn volume(phase: VolumePhase) -> VolumeState {
+        let guid = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".to_string();
         VolumeState {
-            guid: r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".to_string(),
-            mounts: vec![r"C:\".to_string()],
-            kind: crate::volume_state::VolumeKind::Ntfs,
-            filesystem: "NTFS".to_string(),
-            walks: Default::default(),
-            walk: Default::default(),
-            walk_next_id: std::sync::atomic::AtomicU64::new(0),
-            index: RwLock::new(VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse())),
             phase: RwLock::new(phase),
             metadata_pending: RwLock::new(true),
-            journal_max_bytes: RwLock::new(None),
-            indexed: AtomicBool::new(false),
             scope_cache: Mutex::new(Some(ScopeCache {
                 rel: b"windows".to_vec(),
                 entry: 1,
             })),
-            published_generation: std::sync::atomic::AtomicU64::new(0),
-            column_build: parking_lot::Mutex::new(Default::default()),
-            tailless_columns: AtomicBool::new(false),
+            ..VolumeState::found(guid, vec![r"C:\".to_string()])
         }
     }
 

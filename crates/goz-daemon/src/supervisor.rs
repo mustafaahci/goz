@@ -55,6 +55,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::bootstrap;
 use crate::pulse::{Pulse, awake_secs};
+use crate::saved_index;
 use crate::tail::{self, TailHandle};
 use crate::volume_state::{VolumeKind, VolumeRegistry, VolumeState};
 use crate::walk_tail;
@@ -196,38 +197,42 @@ struct VolumeChanges<'a> {
 }
 
 /// Compares `listed`, the machine's volumes now, with the GUIDs of the
-/// `indexed` ones and the filesystem each was found with. `fat`: exFAT and
-/// FAT32 volumes are wanted.
+/// `indexed` ones, and the filesystem and serial number each was found with
+/// (0 for an NTFS one: that is not looked at). `fat`: exFAT and FAT32 volumes
+/// are wanted.
 ///
 /// A volume is gone when it is missing from the listing, when it was formatted
-/// with another filesystem (which keeps its GUID; the next scan finds it as
-/// what it is now), or when it is a walked one and those are not wanted. One
+/// (which keeps its GUID; the next scan finds it as what it is now), or when it
+/// is a walked one and those are not wanted. One
 /// without a name for its filesystem stays: that is a query that failed once
 /// (a waking disk), and dropping the volume for it would cost a full rebuild.
 /// A listed volume goz does not index
 /// yet is asked again every scan, so a disk that was not ready, or a BitLocker
 /// volume unlocked later, is found once its filesystem can be read.
 fn diff_volumes<'a>(
-    indexed: &[(&'a str, &str)],
+    indexed: &[(&'a str, &str, u32)],
     listed: &'a [VolumeInfo],
     fat: bool,
 ) -> VolumeChanges<'a> {
-    let kept = |guid: &str, filesystem: &str| {
+    let same = |v: &VolumeInfo, filesystem: &str, serial: u32| {
+        v.filesystem.is_empty() || v.filesystem == filesystem && (serial == 0 || v.serial == serial)
+    };
+    let kept = |guid: &str, filesystem: &str, serial: u32| {
         listed
             .iter()
-            .any(|v| v.guid_path == guid && (v.filesystem.is_empty() || v.filesystem == filesystem))
+            .any(|v| v.guid_path == guid && same(v, filesystem, serial))
             && (fat || !bootstrap::is_fat(filesystem))
     };
     VolumeChanges {
         found: listed
             .iter()
-            .filter(|v| indexed.iter().all(|(guid, _)| *guid != v.guid_path))
+            .filter(|v| indexed.iter().all(|(guid, ..)| *guid != v.guid_path))
             .filter_map(|v| Some((v, bootstrap::kind_of(v, fat)?)))
             .collect(),
         gone: indexed
             .iter()
-            .filter(|&&(guid, filesystem)| !kept(guid, filesystem))
-            .map(|&(guid, _)| guid)
+            .filter(|&&(guid, filesystem, serial)| !kept(guid, filesystem, serial))
+            .map(|&(guid, ..)| guid)
             .collect(),
     }
 }
@@ -523,6 +528,10 @@ struct Fleet {
     removed: Vec<(String, Instant)>,
     /// Whether exFAT and FAT32 volumes are indexed.
     fat: fn() -> bool,
+    /// Walked volumes let go of, their indexes still to be saved.
+    let_go: Vec<Arc<VolumeState>>,
+    /// The threads that save the earlier ones.
+    savers: Vec<JoinHandle<()>>,
 }
 
 /// A volume let go of for a removal that has not ended.
@@ -542,6 +551,8 @@ impl Fleet {
             removing: HashMap::new(),
             removed: Vec::new(),
             fat: || crate::config::current().index_fat_volumes,
+            let_go: Vec::new(),
+            savers: Vec::new(),
         }
     }
 
@@ -554,9 +565,10 @@ impl Fleet {
         let current = self.volumes.current();
         let indexed: Vec<_> = current
             .iter()
-            .map(|v| (v.guid.as_str(), v.filesystem.as_str()))
+            .map(|v| (v.guid.as_str(), v.filesystem.as_str(), v.serial))
             .collect();
-        let changes = diff_volumes(&indexed, listed, (self.fat)());
+        let fat = (self.fat)();
+        let changes = diff_volumes(&indexed, listed, fat);
         // Once shutdown has begun, stop_all stops every tail, so a volume left
         // waits for it, and a volume found now would only be stopped.
         for guid in changes.gone {
@@ -565,6 +577,10 @@ impl Fleet {
             }
             self.remove(guid);
         }
+        if !fat {
+            self.forget_let_go();
+        }
+        self.save_let_go();
         if self.signals.stopping() {
             return;
         }
@@ -576,9 +592,7 @@ impl Fleet {
             let (guid, mounts) = (vol.guid_path.clone(), vol.mounts.clone());
             let state = Arc::new(match kind {
                 VolumeKind::Ntfs => VolumeState::found(guid, mounts),
-                VolumeKind::Walked => {
-                    VolumeState::found_walked(guid, mounts, vol.filesystem.clone())
-                }
+                VolumeKind::Walked => VolumeState::found_walked(vol),
             });
             tracing::info!(
                 volume = %state.mount_prefix(),
@@ -609,9 +623,39 @@ impl Fleet {
         };
         let gone = self.supervised.swap_remove(i);
         tracing::info!(volume = %gone.state.mount_prefix(), guid, "{why}");
+        let state = gone.state.clone();
         let (tails, notifications) = gone.into_parts(Instant::now() + PENDING_DRAIN_WAIT);
         stop_tails(tails);
+        if state.kind == VolumeKind::Walked {
+            self.let_go.push(state);
+        }
         notifications
+    }
+
+    /// Deletes what is saved of the volumes let go of: they are not wanted any
+    /// more, attached or not.
+    fn forget_let_go(&mut self) {
+        for state in self.let_go.drain(..) {
+            if let Some(place) = &*state.saved.lock() {
+                place.forget();
+            }
+        }
+    }
+
+    /// Saves the indexes of the volumes let go of, each on a thread of its
+    /// own: the file is on another disk, which can be slow, and a removal must
+    /// not wait for it.
+    fn save_let_go(&mut self) {
+        self.savers.retain(|t| !t.is_finished());
+        for state in self.let_go.drain(..) {
+            let spawned = std::thread::Builder::new()
+                .name(format!("goz-save-{}", state.mount_prefix()))
+                .spawn(move || saved_index::save_what_is_left(&state));
+            match spawned {
+                Ok(saver) => self.savers.push(saver),
+                Err(e) => tracing::warn!(error = %e, "cannot start saving an index"),
+            }
+        }
     }
 
     /// Acts on the removals `posted`, answering each query once its volume is
@@ -633,6 +677,7 @@ impl Fleet {
             if let Some(done) = p.done {
                 let _ = done.send(());
             }
+            self.save_let_go();
         }
         (!self.signals.stopping()).then_some(relist)
     }
@@ -785,17 +830,32 @@ impl Fleet {
     /// then, with every volume let go of, and the removal notifications are
     /// unregistered last, on this thread: no callback waits on it any more
     /// (see [`Signals::post`]).
-    fn stop_all(self) {
+    ///
+    /// The indexes of walked volumes are saved last, for at most
+    /// [`SAVE_WAIT`]; a save cut short leaves the file as it was.
+    fn stop_all(mut self) {
+        let walked = self.supervised.iter().map(|s| s.state.clone());
+        self.let_go
+            .extend(walked.filter(|s| s.kind == VolumeKind::Walked));
         let deadline = Instant::now() + PENDING_DRAIN_WAIT;
         let (tails, notifications): (Vec<_>, Vec<_>) = self
             .supervised
-            .into_iter()
+            .drain(..)
             .map(|s| s.into_parts(deadline))
             .unzip();
         stop_tails(tails.into_iter().flatten().collect());
         self.signals.tails_stopped();
+        self.save_let_go();
         drop(notifications);
-        drop(self.removing);
+        self.removing.clear();
+        let until = Instant::now() + SAVE_WAIT;
+        while self.savers.iter().any(|t| !t.is_finished()) {
+            if Instant::now() >= until {
+                tracing::warn!("saving an index takes too long; stopping without it");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -886,13 +946,19 @@ const RELEASE_MAX: Duration = PENDING_DRAIN_WAIT
     .saturating_add(TEARDOWN_WAIT)
     .saturating_add(TEARDOWN_POLL);
 
+/// The most a stop waits for indexes to be saved. A million entries take well
+/// under a second on an SSD.
+const SAVE_WAIT: Duration = Duration::from_secs(5);
+
 /// Total time [`Supervisor::shutdown`] waits for the supervision thread
 /// itself. The thread sees the stop between steps (see [`Fleet::act_on`]),
 /// so its legitimate worst case is the step under way, a listing wait or one
-/// release, then [`Fleet::stop_all`]: two [`RELEASE_MAX`], here with 3.5 s to
-/// spare, 20 s in all. A test pins the coupling.
+/// release, then [`Fleet::stop_all`]: two [`RELEASE_MAX`] and a
+/// [`SAVE_WAIT`], here with 3.5 s to spare, 25 s in all. A test pins the
+/// coupling.
 const SUPERVISOR_JOIN_WAIT: Duration = RELEASE_MAX
     .saturating_mul(2)
+    .saturating_add(SAVE_WAIT)
     .saturating_add(Duration::from_millis(3_500));
 
 /// The supervisor thread body: run the scan loop, then stop every tail. The
@@ -1462,7 +1528,7 @@ mod tests {
             listed(STICK, false, true),
             listed(PLUGGED, true, true),
         ];
-        let ntfs = |guids: [&'static str; 3]| guids.map(|g| (g, "NTFS"));
+        let ntfs = |guids: [&'static str; 3]| guids.map(|g| (g, "NTFS", 0));
         let was = ntfs([C, D, UNPLUGGED]);
         let changes = diff_volumes(&was, &now, false);
         let found: Vec<&str> = changes
@@ -1518,6 +1584,15 @@ mod tests {
         ];
         fleet.reconcile(&misread, Instant::now());
         assert_eq!(indexed(&volumes), [C, D, PLUGGED]);
+
+        // Formatted with the same one it has another serial number.
+        let mut again = now.clone();
+        again[1].serial = 7;
+        fleet.reconcile(&again, Instant::now());
+        assert_eq!(indexed(&volumes), [C, D, PLUGGED], "0 is not compared");
+        again[1].serial = 8;
+        let was = [(C, "NTFS", 0), (D, "exFAT", 7)];
+        assert_eq!(diff_volumes(&was, &again, true).gone, [D]);
 
         // Formatted with another filesystem, either way round, a volume is let
         // go of, and the next scan finds it as what it is now.
@@ -1975,7 +2050,7 @@ mod tests {
     #[test]
     fn shutdown_outwaits_one_release_then_stop_all() {
         assert!(RELEASE_MAX >= PENDING_DRAIN_WAIT + TEARDOWN_WAIT + TEARDOWN_POLL);
-        let worst = LISTING_WAIT.max(RELEASE_MAX) + RELEASE_MAX;
+        let worst = LISTING_WAIT.max(RELEASE_MAX) + RELEASE_MAX + SAVE_WAIT;
         assert!(
             SUPERVISOR_JOIN_WAIT >= worst + Duration::from_secs(2),
             "{SUPERVISOR_JOIN_WAIT:?} against a worst case of {worst:?}"

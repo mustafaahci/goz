@@ -29,6 +29,8 @@ mod pulse;
 #[cfg(windows)]
 mod run;
 #[cfg(windows)]
+mod saved_index;
+#[cfg(windows)]
 mod server;
 #[cfg(windows)]
 mod service;
