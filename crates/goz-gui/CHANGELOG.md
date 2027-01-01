@@ -17,6 +17,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `goz --volumes only X: ""` is refused. An empty name chose the whole volume.
 - A very large `fat_rescan_hours` made gozd read every folder without end.
 
+### Changed
+
+- On an SSD, reading every folder of an exFAT or FAT32 volume again, after a start or a rescan, takes about a quarter of the time: several folders are read at once, as in the first read. A disk that does not tell Windows it is an SSD is still read one folder at a time.
+
 ## [0.10.0] - 2027-01-01
 
 ### Added

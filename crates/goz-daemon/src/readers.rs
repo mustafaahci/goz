@@ -1,4 +1,4 @@
-//! Threads that list several folders of a volume at once, for its first read.
+//! Threads that list several folders of a volume at once, for a read of all.
 //!
 //! An SSD answers many requests in the time of one, and reading one folder
 //! after another leaves it waiting. These threads only list: the tail thread
@@ -83,6 +83,7 @@ pub(crate) fn read_guarded(
 struct Order {
     job: Job,
     path: Vec<u16>,
+    low: bool,
     losses: u64,
 }
 
@@ -107,12 +108,15 @@ impl Shared {
         self.stop.load(Ordering::Relaxed) || self.wanted.load(Ordering::Acquire)
     }
 
-    fn list(&self, path: &[u16]) -> Option<FolderRead> {
+    fn list(&self, path: &[u16], low: bool) -> Option<FolderRead> {
         if self.drop_all() {
             return Some(FolderRead::GivenUp);
         }
         let mut folder = DirList::open(path).ok()?;
-        let read = read_guarded(&mut folder, false, || Ok(!self.drop_all()));
+        if low {
+            folder.low_priority();
+        }
+        let read = read_guarded(&mut folder, low, || Ok(!self.drop_all()));
         // Said before this folder is closed: another opened in its place would
         // have the rename refused.
         if matches!(read, Ok(Some(FolderRead::Wanted))) {
@@ -166,10 +170,16 @@ impl Readers {
                     }
                     loop {
                         let order = shared.orders.lock().recv();
-                        let Ok(Order { job, path, losses }) = order else {
+                        let Ok(Order {
+                            job,
+                            path,
+                            low,
+                            losses,
+                        }) = order
+                        else {
                             break;
                         };
-                        let read = shared.list(&path);
+                        let read = shared.list(&path, low);
                         if tx.send(Done { job, losses, read }).is_err() {
                             break;
                         }
@@ -194,10 +204,17 @@ impl Readers {
         self.ordered < 2 * self.threads.len()
     }
 
-    /// Has the folder at `path` read.
-    pub(crate) fn order(&mut self, job: Job, path: Vec<u16>, losses: u64) {
+    /// Has the folder at `path` read, at `low` priority if it can.
+    pub(crate) fn order(&mut self, job: Job, path: Vec<u16>, low: bool, losses: u64) {
         if let Some(orders) = &self.orders
-            && orders.send(Order { job, path, losses }).is_ok()
+            && orders
+                .send(Order {
+                    job,
+                    path,
+                    low,
+                    losses,
+                })
+                .is_ok()
         {
             self.ordered += 1;
             self.moved = Instant::now();

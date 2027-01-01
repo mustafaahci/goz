@@ -17,9 +17,9 @@
 //! [`DirList`], which makes the rename wait and says so; the listing is then
 //! dropped, and no folder opened until the rename is done.
 //!
-//! The first read of a disk that does not seek lists several folders at once,
-//! on threads of their own (see [`crate::readers`]); every later one is left
-//! to this thread, as the volume is searchable meanwhile.
+//! A read of every folder lists several at once on a disk that does not seek,
+//! on threads of their own (see [`crate::readers`]). Folders that changed are
+//! otherwise left to this thread.
 //!
 //! No index lock is held across disk I/O: a listing runs with none and is
 //! applied under a short write lock.
@@ -85,8 +85,8 @@ const CATCH_UP_GRACE: u64 = 5_000;
 const MOUNTED_EVERY: Duration = Duration::from_secs(5);
 const DRAIN_EVERY: Duration = Duration::from_millis(100);
 
-/// How many folders are listed at once in the first read. Four were a little
-/// slower on an SSD, and sixteen hardly faster.
+/// How many folders are listed at once in a read of every folder. Four were a
+/// little slower on an SSD, and sixteen hardly faster.
 const READERS: usize = 8;
 
 /// How long folders are then read one at a time after somebody waited for one
@@ -350,7 +350,7 @@ struct WalkTail<'a> {
     waited_for: bool,
     /// When that was last so.
     last_wait: Option<Instant>,
-    /// How many threads list folders in the first read.
+    /// How many threads list folders in a read of every folder.
     readers: usize,
     /// Every folder has been read since the index was last saved.
     all_read: bool,
@@ -399,7 +399,7 @@ impl WalkTail<'_> {
             self.sync.pause(self.state.paused.load(Ordering::Relaxed));
             let went_on = match &mut readers {
                 Some(readers) if readers.ordered() > 0 || !self.reads_alone() => {
-                    self.step_wide(&mut index, readers)?
+                    self.step_wide(&mut index, readers, 0)?.is_some()
                 }
                 _ => self.step(&mut index, 0)?.is_some(),
             };
@@ -443,6 +443,8 @@ impl WalkTail<'_> {
     /// Keeps the index equal to the volume until stopped.
     fn follow(&mut self, options: &impl Fn() -> IndexConfig) -> Result<()> {
         let mut index = self.state;
+        // While every folder is read again, and until what they have is done.
+        let mut readers: Option<Readers> = None;
         while !self.stopping() {
             self.pulse.beat();
             self.check_mounted()?;
@@ -480,9 +482,20 @@ impl WalkTail<'_> {
                 None => IDLE_POLL,
             };
             self.drain(&mut index, wait)?;
-            if self.sync.next_due(self.now()) == Some(0)
-                && let Some(out) = self.step(&mut index, now_filetime())?
-            {
+            if self.reading_all.is_none() {
+                readers = readers.filter(|r| r.ordered() > 0);
+            } else if readers.is_none() && self.readers > 1 {
+                readers = Readers::start(self.readers).ok();
+            }
+            let due = self.sync.next_due(self.now()) == Some(0);
+            let out = match &mut readers {
+                Some(readers) if readers.ordered() > 0 || (due && !self.reads_alone()) => {
+                    self.step_wide(&mut index, readers, now_filetime())?
+                }
+                _ if due => self.step(&mut index, now_filetime())?,
+                _ => None,
+            };
+            if let Some(out) = out {
                 if out.wants_merge {
                     tail::merge_names(self.state);
                 }
@@ -625,16 +638,24 @@ impl WalkTail<'_> {
     }
 
     /// [`Self::step`] with the folders listed by `readers`: applies those that
-    /// are done and orders the next. `false` when none is due or being read.
-    fn step_wide(&mut self, index: &mut impl IndexAccess, readers: &mut Readers) -> Result<bool> {
+    /// are done and orders the next. `None` when none is due or being read.
+    fn step_wide(
+        &mut self,
+        index: &mut impl IndexAccess,
+        readers: &mut Readers,
+        now_ft: i64,
+    ) -> Result<Option<ListingOutcome>> {
         self.pulse.beat();
         self.check_mounted()?;
         let done = readers.take()?;
         // One drain is after the end of every read in `done`, and before the
         // next folders are chosen.
         self.drain(index, Duration::ZERO)?;
+        let mut all = ListingOutcome::default();
         for folder in done {
-            self.take_folder(index, folder)?;
+            let out = self.take_folder(index, folder, now_ft)?;
+            all.wants_merge |= out.wants_merge;
+            all.wants_compact |= out.wants_compact;
         }
         if readers.wanted() {
             if readers.ordered() == 0 {
@@ -642,35 +663,48 @@ impl WalkTail<'_> {
                 self.let_through(index)?;
                 readers.go_on();
             }
-            return Ok(true);
+            return Ok(Some(all));
         }
         let now = self.now();
-        while readers.has_room() && !self.stopping() && !self.reads_alone() {
+        while self.reading_all.is_some()
+            && readers.has_room()
+            && !self.stopping()
+            && !self.reads_alone()
+        {
             let Some(job) = index.with(|ix| self.sync.next_job(ix, now)) else {
                 break;
             };
             let path = self.path_of(&job.path);
-            readers.order(job, path, self.losses.count);
+            let low = job.of_all && self.pace.as_ref().is_some_and(|p| p.low(now));
+            readers.order(job, path, low, self.losses.count);
         }
-        Ok(readers.ordered() > 0)
+        Ok((readers.ordered() > 0).then_some(all))
     }
 
     /// Applies a folder that a reader is done with.
-    fn take_folder(&mut self, index: &mut impl IndexAccess, done: Done) -> Result<()> {
+    fn take_folder(
+        &mut self,
+        index: &mut impl IndexAccess,
+        done: Done,
+        now_ft: i64,
+    ) -> Result<ListingOutcome> {
         let now = self.now();
         let listing = match done.read {
             // As in `read`.
             _ if done.losses != self.losses.count || self.stopping() => None,
-            None => return self.read(index, done.job, false, 0).map(drop),
+            None => return self.read(index, done.job, false, now_ft),
             Some(read) => self.listing_of(read),
         };
-        match listing {
-            Some(listing) => {
-                index.with(|ix| self.sync.apply(ix, done.job.id, listing, 0, now));
-            }
-            None => self.sync.give_up(done.job.id, now),
+        let Some(listing) = listing else {
+            self.sync.give_up(done.job.id, now);
+            return Ok(ListingOutcome::default());
+        };
+        if done.job.of_all
+            && let Some(pace) = &mut self.pace
+        {
+            pace.done(now);
         }
-        Ok(())
+        Ok(index.with(|ix| self.sync.apply(ix, done.job.id, listing, now_ft, now)))
     }
 
     /// Hands the changes there are to [`TreeSync`], waiting up to `wait` for
@@ -1948,6 +1982,68 @@ mod tests {
         assert!(!v.state.indexed.load(Ordering::Acquire));
         // Nothing of it is left open.
         fs::rename(v.dir.join("docs"), v.dir.join("papers")).unwrap();
+    }
+
+    /// Every folder is read again after changes nobody saw, by one and by
+    /// many, and while the folder everything is in keeps being renamed. What
+    /// changed gets the time it was found, and nothing else does.
+    #[test]
+    fn a_later_read_finds_the_same_however_many_read() {
+        let v = Volume::new();
+        many_folders(&v, 600);
+        let columns = Columns::NONE.with(Column::RecentChange, true);
+        let (docs, papers) = (v.dir.join("docs"), v.dir.join("papers"));
+        for (turn, readers) in [1, 2, READERS, READERS].into_iter().enumerate() {
+            let (stop, pulse) = (AtomicBool::new(false), TailPulse::new());
+            let mut tail = tail_of(&v, &stop, &pulse, WATCH_BUFFER);
+            tail.readers = readers;
+            assert!(tail.build(columns).unwrap());
+            let missed = format!("missed {turn}.txt");
+            let deep = docs.join("a3").join("b3").join("c3");
+            fs::write(deep.join(&missed), "x").unwrap();
+            fs::remove_dir_all(docs.join("a5").join(format!("b{}", 5 + 7 * turn))).unwrap();
+            tail.watch = DirWatch::open(&v.state.guid, WATCH_BUFFER).unwrap();
+            assert_ne!(v.indexed(), v.on_disk());
+
+            let (before, scanned) = (now_filetime(), v.state.walk.lock().scanned_ft);
+            v.state.rescan_asked.store(true, Ordering::Release);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    let late = || Instant::now() > deadline;
+                    while v.state.walk.lock().scanned_ft == scanned && !late() {
+                        if turn == 3 {
+                            for (from, to) in [(&docs, &papers), (&papers, &docs)] {
+                                while fs::rename(from, to).is_err() && !late() {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    while v.indexed() != v.on_disk() && !late() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                });
+                let options = || IndexConfig {
+                    index_recent_changes: true,
+                    save_fat_index: false,
+                    ..IndexConfig::default()
+                };
+                tail.follow(&options).unwrap();
+            });
+            assert!(v.state.walk.lock().scanned_ft > scanned, "{readers}");
+            assert_eq!(v.indexed(), v.on_disk(), "{readers}");
+            let changed = |path: &str| {
+                let frn = v.id(path).unwrap();
+                let index = v.state.index.read();
+                index.entry(index.head_of(frn).unwrap()).rtime()
+            };
+            let found = changed(&format!(r"docs\a3\b3\c3\{missed}"));
+            assert!(found.is_some_and(|ft| ft >= before), "{readers}");
+            assert_eq!(changed(r"docs\a3\b3\c3\file 0"), None, "{readers}");
+        }
     }
 
     /// Another thread keeps changing the tree, reusing a few names, while the
