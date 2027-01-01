@@ -555,7 +555,7 @@ mod tests {
                             "KEY" => "size",
                             "TEXT" => "text",
                             "get|set" => "get",
-                            "list|include|exclude|auto" => "list",
+                            "list|CHANGE" => "list",
                             other => panic!("{form}: no sample value for {other}"),
                         };
                     }

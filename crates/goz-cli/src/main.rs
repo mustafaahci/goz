@@ -127,7 +127,8 @@ mod win {
         filetime_to_unix_ms,
     };
     use goz_core::proto::{
-        CONFIG_KEYS, PROTO_VERSION, QueryRequest, QueryResults, Request, Response, feature,
+        CONFIG_KEYS, PROTO_VERSION, QueryRequest, QueryResults, RESCAN_HOURS_KEY, Request,
+        Response, feature,
     };
     use goz_core::types::{EsColumn, SortKey, SortSpec};
     use std::io::Write;
@@ -571,6 +572,8 @@ mod win {
                     let on = config.get(key).unwrap_or(false);
                     out.push_str(&format!("{key}={}\n", u8::from(on)));
                 }
+                let hours = config.fat_rescan_hours;
+                out.push_str(&format!("{RESCAN_HOURS_KEY}={hours}\n"));
                 Ok(super::print(&out))
             }
             Ok(Response::Error { message, .. }) => Err(change_refused(&message, "--config set")),

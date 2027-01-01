@@ -28,6 +28,6 @@ pub use frame::{
 pub use types::{
     CONFIG_KEYS, ColumnStatus, ConfigChange, DaemonStatus, FatVolume, IndexConfig,
     MAX_CLIENT_FRAME, MAX_SERVER_FRAME, MemPair, PAGE_ROWS, PIPE_NAME, PROTO_VERSION, ProtoError,
-    QueryRequest, QueryResults, Request, Response, ResultItem, SERVICE_NAME, VolumeChange,
-    VolumeChoice, VolumeGen, VolumeMemory, VolumeStatus, WalkInfo, feature,
+    QueryRequest, QueryResults, RESCAN_HOURS_KEY, Request, Response, ResultItem, SERVICE_NAME,
+    VolumeChange, VolumeChoice, VolumeGen, VolumeMemory, VolumeStatus, WalkInfo, feature,
 };

@@ -115,6 +115,25 @@ impl Store {
         slots.entry(path).or_insert_with_key(new).clone()
     }
 
+    /// Every volume with a saved index, and when that was saved, a FILETIME.
+    pub(crate) fn saved(&self) -> Vec<(VolumeInfo, i64)> {
+        let dir = self
+            .dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_dir(dir).ok());
+        let files = dir.into_iter().flatten().flatten().map(|f| f.path());
+        files
+            .filter(|path| path.extension().is_some_and(|e| e == EXTENSION))
+            .filter_map(|path| {
+                let slot = self.slots.lock().get(&path).cloned();
+                // One that is open cannot be replaced.
+                let _file = slot.as_ref().map(|slot| slot.file.lock());
+                let header = header_of(&path)?;
+                Some((volume_of(&header), header.saved_ft))
+            })
+            .collect()
+    }
+
     /// Deletes the saved index of every volume but those to `keep`, for good
     /// unless it is saved again by a tail that starts later.
     pub(crate) fn forget_unless(&self, keep: impl Fn(&VolumeInfo) -> bool) {

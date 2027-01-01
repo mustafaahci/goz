@@ -201,6 +201,7 @@ fn run(
         losses: LossPolicy::default(),
         reading_all: None,
         pace: None,
+        at_once: false,
         asked_mounted: None,
         gave_way: None,
         waited_for: false,
@@ -321,6 +322,8 @@ struct WalkTail<'a> {
     /// What tells when a folder of it is read at low priority; `None` when
     /// none is.
     pace: Option<Pace>,
+    /// Somebody waits for the read of every folder now under way.
+    at_once: bool,
     /// When the volume was last asked whether it is still mounted.
     asked_mounted: Option<Instant>,
     /// How many listings in a row were dropped for somebody waiting, and when
@@ -374,7 +377,14 @@ impl WalkTail<'_> {
         }
         self.reading_all = Some(Instant::now());
         // No date recently changed: what is already there did not just change.
-        while !self.stopping() && self.step(&mut index, 0)?.is_some() {
+        while !self.stopping() {
+            self.sync.pause(self.state.paused.load(Ordering::Relaxed));
+            if self.step(&mut index, 0)?.is_none() {
+                if self.sync.is_built() {
+                    break;
+                }
+                self.drain(&mut index, IDLE_POLL)?;
+            }
             self.publish_status();
         }
         if self.stopping() {
@@ -413,8 +423,20 @@ impl WalkTail<'_> {
             self.check_mounted()?;
             let options = options();
             self.follow_columns(Columns::of_config(&options));
-            // Only the first read has somebody waiting for it.
-            if !options.fat_low_priority || self.reading_all.is_none() {
+            self.sync.pause(self.state.paused.load(Ordering::Relaxed));
+            if self.state.rescan_asked.swap(false, Ordering::AcqRel) {
+                self.at_once = true;
+                if self.reading_all.is_none() {
+                    self.read_all();
+                }
+            } else if self.reading_all.is_none()
+                && !self.state.paused.load(Ordering::Relaxed)
+                && !self.losses.waiting()
+                && self.is_scan_older_than(options.fat_rescan_hours)
+            {
+                self.read_all();
+            }
+            if !options.fat_low_priority || self.at_once || self.reading_all.is_none() {
                 self.pace = None;
             } else if self.pace.is_none() {
                 self.pace = Some(Pace::new(self.now()));
@@ -447,6 +469,13 @@ impl WalkTail<'_> {
             self.save_if_due(&mut index)?;
         }
         Ok(())
+    }
+
+    /// Whether every folder was last read `hours` ago or longer; 0 for never.
+    fn is_scan_older_than(&self, hours: u32) -> bool {
+        const HOUR: i64 = 3_600 * 10_000_000;
+        let scanned = self.state.walk.lock().scanned_ft;
+        hours != 0 && scanned.is_some_and(|ft| now_filetime() - ft >= i64::from(hours) * HOUR)
     }
 
     /// Saves the index when it is time to and it changed. The changes that
@@ -847,6 +876,9 @@ impl WalkTail<'_> {
             walk.scanned_ft = Some(now_filetime());
             walk.scan_ms = began.elapsed().as_millis() as u64;
             self.all_read = true;
+            self.at_once = false;
+            // One asked for during the first read.
+            self.state.rescan_asked.store(false, Ordering::Release);
         }
     }
 
@@ -886,6 +918,7 @@ impl WalkTail<'_> {
             None => (0, 0),
         };
         (walk.read_folders, walk.of_folders) = (read as u64, of as u64);
+        walk.paused = of != 0 && self.state.paused.load(Ordering::Relaxed);
     }
 }
 
@@ -1211,6 +1244,7 @@ mod tests {
             losses: LossPolicy::default(),
             reading_all: None,
             pace: None,
+            at_once: false,
             asked_mounted: None,
             gave_way: None,
             waited_for: false,
@@ -1738,6 +1772,47 @@ mod tests {
         const { assert!(CATCH_UP_GRACE >= 2 * TIMING.max_delay) };
         // It waits no longer than the supervisor thinks a live tail may.
         const { assert!(IDLE_POLL.as_millis() < 1000) };
+    }
+
+    /// A read asked for can be paused: changes are followed meanwhile, and the
+    /// volume is not live until it went on and ended.
+    #[test]
+    fn a_rescan_is_paused_and_resumed() {
+        let mut v = Volume::new();
+        v.start(|| Columns::NONE);
+        v.settle();
+        let scanned = || v.state.walk.lock().scanned_ft;
+        let first = scanned();
+        v.state.paused.store(true, Ordering::Relaxed);
+        std::thread::sleep(IDLE_POLL * 2);
+        v.state.rescan_asked.store(true, Ordering::Release);
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("the read waits", &|| v.state.walk.lock().paused);
+        fs::write(v.dir.join("new.txt"), "1").unwrap();
+        until("a change is followed", &|| v.indexed() == v.on_disk());
+        assert_eq!((v.phase(), scanned()), (VolumePhase::Rescanning, first));
+        v.state.paused.store(false, Ordering::Relaxed);
+        v.settle();
+        assert!(scanned() > first);
+    }
+
+    /// The time is the clock's, as a computer asleep does not count.
+    #[test]
+    fn a_read_of_every_folder_is_due_after_some_hours() {
+        let v = Volume::new();
+        let (stop, pulse) = (AtomicBool::new(false), TailPulse::new());
+        let tail = tail_of(&v, &stop, &pulse, WATCH_BUFFER);
+        assert!(!tail.is_scan_older_than(1), "never read, so being read");
+        let hours_ago = |h: i64| now_filetime() - h * 3_600 * 10_000_000;
+        v.state.walk.lock().scanned_ft = Some(hours_ago(5));
+        assert!(tail.is_scan_older_than(5) && !tail.is_scan_older_than(6));
+        assert!(!tail.is_scan_older_than(0));
     }
 
     /// Low while folders keep getting done, normal once none is for a second.

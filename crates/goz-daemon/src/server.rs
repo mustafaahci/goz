@@ -489,7 +489,9 @@ async fn handle_connection(
                 // Both ask the disks for what they are, which can block.
                 Ok(req @ (Request::Volumes | Request::ChangeVolume { .. })) => {
                     let admin = is_elevated_admin(server);
-                    let reply = tokio::task::spawn_blocking(move || fat_volumes_reply(req, admin))
+                    let indexed = volumes.current();
+                    let answer = move || fat_volumes_reply(req, admin, &indexed);
+                    let reply = tokio::task::spawn_blocking(answer)
                         .await
                         .context("volume request panicked")?;
                     let mut out = Vec::new();
@@ -1199,7 +1201,7 @@ fn is_elevated_admin(server: &NamedPipeServer) -> bool {
 }
 
 /// Answers `Volumes` and `ChangeVolume`, the second only of an `admin`.
-fn fat_volumes_reply(req: Request, admin: bool) -> Response {
+fn fat_volumes_reply(req: Request, admin: bool, indexed: &VolumeSet) -> Response {
     if !admin && matches!(req, Request::ChangeVolume { .. }) {
         return Response::Error {
             code: ProtoError::Unsupported,
@@ -1208,16 +1210,24 @@ fn fat_volumes_reply(req: Request, admin: bool) -> Response {
                 .into(),
         };
     }
-    let store = config::init();
-    match (crate::bootstrap::list_volumes(), req) {
-        (Ok(listed), Request::ChangeVolume { volume, change }) => {
-            crate::fat_volumes::change(store, &volume, change, &listed)
+    let listed = match crate::bootstrap::list_volumes() {
+        Ok(listed) => listed,
+        Err(e) => {
+            return Response::Error {
+                code: ProtoError::Internal,
+                message: format!("the volumes were not listed: {e:#}"),
+            };
         }
-        (Ok(listed), _) => crate::fat_volumes::list(store, &listed),
-        (Err(e), _) => Response::Error {
-            code: ProtoError::Internal,
-            message: format!("the volumes were not listed: {e:#}"),
-        },
+    };
+    let volumes = crate::fat_volumes::FatVolumes {
+        config: config::init(),
+        store: crate::saved_index::store(),
+        indexed,
+        listed: &listed,
+    };
+    match req {
+        Request::ChangeVolume { volume, change } => volumes.change(&volume, change),
+        _ => volumes.list(),
     }
 }
 
@@ -1257,7 +1267,7 @@ fn set_config(
                 )
             };
             if fat(&before) != fat(&now) {
-                crate::fat_volumes::follow_selection(store);
+                crate::fat_volumes::follow_selection(store, crate::saved_index::store());
             }
             Response::Config(now)
         }

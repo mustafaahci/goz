@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 use goz_core::index::Columns;
 
-use goz_core::proto::{CONFIG_KEYS, ConfigChange, IndexConfig, VolumeChoice};
+use goz_core::proto::{CONFIG_KEYS, ConfigChange, IndexConfig, RESCAN_HOURS_KEY, VolumeChoice};
 use goz_winfs::VolumeInfo;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,8 @@ fn parse(text: &str) -> Options {
         let (key, value) = (key.trim(), value.trim());
         if key == "volume" {
             options.chosen.extend(serde_json::from_str::<Chosen>(value));
+        } else if key == RESCAN_HOURS_KEY {
+            options.config.fat_rescan_hours = value.parse().unwrap_or(0);
         } else if let (Some(slot), true) = (options.config.slot(key), matches!(value, "0" | "1")) {
             *slot = value == "1";
         }
@@ -223,6 +225,8 @@ fn render(options: &Options) -> String {
         let on = options.config.get(key).unwrap_or(false);
         out.push_str(&format!("{key}={}\r\n", u8::from(on)));
     }
+    let hours = options.config.fat_rescan_hours;
+    out.push_str(&format!("{RESCAN_HOURS_KEY}={hours}\r\n"));
     for chosen in &options.chosen {
         let json = serde_json::to_string(chosen).unwrap_or_default();
         out.push_str(&format!("volume={json}\r\n"));
@@ -298,6 +302,7 @@ mod tests {
         assert_eq!(wants(&store), [false, true]);
         let on = ConfigChange {
             index_fat_volumes: Some(true),
+            fat_rescan_hours: Some(24),
             ..ConfigChange::default()
         };
         store.set(&on).expect("written");
@@ -307,6 +312,7 @@ mod tests {
         let again = ConfigStore::load(Some(path));
         assert_eq!(again.selection().chosen, store.selection().chosen);
         assert_eq!(again.get(), store.get());
+        assert_eq!(again.get().fat_rescan_hours, 24);
         for vol in [&disk, &card] {
             again.choose(vol, VolumeChoice::Auto).expect("written");
         }

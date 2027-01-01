@@ -76,7 +76,7 @@
 
 use super::Exit;
 use super::es_only::ES_ONLY_SWITCHES;
-use crate::proto::{CONFIG_KEYS, ConfigChange, VolumeChange, VolumeChoice};
+use crate::proto::{CONFIG_KEYS, ConfigChange, RESCAN_HOURS_KEY, VolumeChange, VolumeChoice};
 use crate::query::{ContentQuery, QueryError};
 use crate::types::{EsColumn, SortDir, SortKey, SortSpec};
 
@@ -447,7 +447,7 @@ impl SwitchAction {
             SwitchAction::SortParam => Some("KEY"),
             SwitchAction::SearchParam => Some("TEXT"),
             SwitchAction::Config => Some("get|set"),
-            SwitchAction::Volumes => Some("list|include|exclude|auto"),
+            SwitchAction::Volumes => Some("list|CHANGE"),
             SwitchAction::Format(_)
             | SwitchAction::Column(_)
             | SwitchAction::SortFixed(..)
@@ -1010,8 +1010,8 @@ pub(super) const SWITCHES: &[Switch] = &[
         spelling: names(&[], &["volumes"], SwitchAction::Volumes),
         group: Group::Other,
         quick: false,
-        help: "List the exFAT and FAT32 volumes; include X:, exclude X: or auto X: changes \
-               whether gozd indexes one, from an elevated prompt",
+        help: "List the exFAT and FAT32 volumes; include, exclude, auto, rescan, pause, resume \
+               or forget X: changes one, from an elevated prompt (see USAGE.md)",
     },
     row(
         &["argv"],
@@ -1744,13 +1744,20 @@ fn take_config(tokens: &mut impl Tokens, token: &str) -> Result<ConfigCommand, E
                     EsFatal::bad_param(token, &pair, &format!("KEY=0|1 with KEY one of {keys}"))
                 };
                 let (key, value) = pair.split_once('=').ok_or_else(bad)?;
+                any = true;
+                if key == RESCAN_HOURS_KEY {
+                    let hours = value.parse().map_err(|_| {
+                        EsFatal::bad_param(token, &pair, &format!("{key}=HOURS, 0 for never"))
+                    })?;
+                    change.fat_rescan_hours = Some(hours);
+                    continue;
+                }
                 let on = match value.to_ascii_lowercase().as_str() {
                     "1" | "on" | "true" | "yes" => true,
                     "0" | "off" | "false" | "no" => false,
                     _ => return Err(bad()),
                 };
                 *change.slot(key).ok_or_else(bad)? = Some(on);
-                any = true;
             }
             if any {
                 Ok(ConfigCommand::Set(change))
@@ -1765,19 +1772,23 @@ fn take_config(tokens: &mut impl Tokens, token: &str) -> Result<ConfigCommand, E
 /// `--volumes`'s parameter: `list`, or a change and the volume it is of.
 fn take_volumes(tokens: &mut impl Tokens, token: &str) -> Result<VolumesCommand, EsFatal> {
     let what = take_param(tokens, token)?;
-    let choice = match what.as_str() {
+    let change = match what.as_str() {
         "list" => return Ok(VolumesCommand::List),
-        "include" => VolumeChoice::Include,
-        "exclude" => VolumeChoice::Exclude,
-        "auto" => VolumeChoice::Auto,
+        "include" => VolumeChange::Choose(VolumeChoice::Include),
+        "exclude" => VolumeChange::Choose(VolumeChoice::Exclude),
+        "auto" => VolumeChange::Choose(VolumeChoice::Auto),
+        "rescan" => VolumeChange::Rescan,
+        "pause" => VolumeChange::Pause,
+        "resume" => VolumeChange::Resume,
+        "forget" => VolumeChange::Forget,
         other => {
-            let want = "list, include, exclude or auto";
+            let want = "list, include, exclude, auto, rescan, pause, resume or forget";
             return Err(EsFatal::bad_param(token, other, want));
         }
     };
     Ok(VolumesCommand::Change {
         volume: take_param(tokens, token)?,
-        change: VolumeChange::Choose(choice),
+        change,
     })
 }
 
@@ -2611,8 +2622,15 @@ mod tests {
                 change: VolumeChange::Choose(VolumeChoice::Exclude),
             })
         );
+        let Some(ConfigCommand::Set(change)) =
+            plan(&["--config", "set", "fat_rescan_hours=24"]).config
+        else {
+            panic!("expected a set");
+        };
+        assert_eq!(change.fat_rescan_hours, Some(24));
         for bad in [
             &["--config", "set"][..],
+            &["--config", "set", "fat_rescan_hours=daily"],
             &["--config", "set", "bogus=1"],
             &["--config", "set", "index_attributes=2"],
             &["--config", "toggle"],

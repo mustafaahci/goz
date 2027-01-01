@@ -144,6 +144,7 @@ pub struct TreeSync {
     found: usize,
     /// How many changed folders were read since the last of `fresh`.
     changed_in_a_row: u32,
+    paused: bool,
     reading: Option<Reading>,
     /// The old name of a rename whose new name is in the next buffer.
     renamed_old: Option<(Vec<u8>, u64)>,
@@ -165,6 +166,7 @@ impl TreeSync {
             fresh: vec![(WALK_ROOT_FRN, now)],
             found: 1,
             changed_in_a_row: 0,
+            paused: false,
             reading: None,
             renamed_old: None,
             failed_in_a_row: 0,
@@ -254,6 +256,12 @@ impl TreeSync {
         self.renamed_old.is_some()
     }
 
+    /// Stops the read of every folder, or has it go on. Changed folders are
+    /// read meanwhile as ever.
+    pub fn pause(&mut self, on: bool) {
+        self.paused = on;
+    }
+
     /// The next folder to read, `None` while none is due.
     ///
     /// A job not yet applied is given up and its folder waits again.
@@ -265,13 +273,16 @@ impl TreeSync {
         loop {
             // Changed folders first: they are few, and a long walk of new
             // ones must not hold them up.
-            let turn = self.changed_in_a_row < CHANGED_IN_A_ROW || self.fresh.is_empty();
+            let turn =
+                self.changed_in_a_row < CHANGED_IN_A_ROW || self.fresh.is_empty() || self.paused;
             let due = self.waiting.by_due.first();
             let due = due.filter(|(due, _)| turn && *due <= now);
             let (folder, since, fresh) = if let Some(&(_, folder)) = due {
                 let since = self.waiting.remove(folder).unwrap_or(now);
                 self.changed_in_a_row += 1;
                 (folder, since, false)
+            } else if self.paused {
+                return None;
             } else {
                 let (folder, since) = self.fresh.pop()?;
                 self.changed_in_a_row = 0;
@@ -385,7 +396,8 @@ impl TreeSync {
     /// How long until a folder is due, 0 when one is now, `None` when none
     /// waits: how long the watch may be waited on.
     pub fn next_due(&self, now: u64) -> Option<u64> {
-        if !self.fresh.is_empty() || self.reading.is_some() || self.renamed_old.is_some() {
+        let fresh = !self.fresh.is_empty() && !self.paused;
+        if fresh || self.reading.is_some() || self.renamed_old.is_some() {
             return Some(0);
         }
         let &(due, _) = self.waiting.by_due.first()?;

@@ -660,6 +660,30 @@ fn a_full_read_goes_on_while_folders_change() {
     assert!((20..50).contains(&turns), "{turns}");
 }
 
+/// A paused read of every folder leaves the changes, and goes on where it was.
+#[test]
+fn a_paused_full_read_still_follows_changes() {
+    let (mut r, [docs, ..]) = Run::sample(Style::Fat);
+    r.fs.create(docs, "missed", false);
+    r.fs.events.clear();
+    r.sync.resync(&r.index, r.now);
+    r.turn(usize::MAX, |_, _| {});
+    r.sync.pause(true);
+    let before = r.sync.progress();
+    assert!(!r.turn(usize::MAX, |_, _| {}));
+    assert_eq!(r.sync.next_due(r.now), None);
+    r.fs.create(0, "new", false);
+    r.drain(1);
+    r.now += TIMING.quiet;
+    assert_eq!(r.sync.next_due(r.now), Some(0));
+    assert!(r.turn(usize::MAX, |_, _| {}) && r.tree().contains_key("new"));
+    assert!(!r.sync.is_built());
+    assert_eq!(r.sync.progress(), before);
+    r.sync.pause(false);
+    r.settle();
+    r.check();
+}
+
 /// The first read counts what it finds, a later one knows how many there are;
 /// a folder found, or gone, on the way changes neither end of it.
 #[test]

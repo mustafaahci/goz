@@ -132,8 +132,8 @@ pub mod feature {
     /// a read of every folder is and when the index was saved.
     pub const SAVED_VOLUMES: &str = "volumes:saved";
     /// `Request::Volumes`, `Request::ChangeVolume` and the options
-    /// `auto_include_removable_fat_volumes` and `fat_low_priority` are
-    /// understood.
+    /// `auto_include_removable_fat_volumes`, `fat_low_priority` and
+    /// `fat_rescan_hours` are understood.
     pub const CHOOSE_VOLUMES: &str = "volumes:choose";
     /// `Request::GetConfig` and `Request::SetConfig` are understood.
     pub const CONFIG: &str = "config";
@@ -168,6 +168,9 @@ pub struct IndexConfig {
     /// Check every folder of such a volume at low disk priority. Not one of
     /// Everything's names.
     pub fat_low_priority: bool,
+    /// Check every folder of such a volume again after so many hours, 0 for
+    /// never.
+    pub fat_rescan_hours: u32,
 }
 
 impl Default for IndexConfig {
@@ -190,12 +193,16 @@ impl Default for IndexConfig {
             auto_include_removable_fat_volumes: false,
             save_fat_index: true,
             fat_low_priority: true,
+            fat_rescan_hours: 0,
         }
     }
 }
 
-/// Every option's key, Everything's spelling, in the order the options
-/// page lists them.
+/// The one option that is a number.
+pub const RESCAN_HOURS_KEY: &str = "fat_rescan_hours";
+
+/// The key of every option that is on or off, Everything's spelling, in the
+/// order the options page lists them.
 pub const CONFIG_KEYS: [&str; 15] = [
     "index_folder_size",
     "index_date_created",
@@ -259,6 +266,7 @@ impl IndexConfig {
                 *slot = v;
             }
         }
+        self.fat_rescan_hours = change.fat_rescan_hours.unwrap_or(self.fat_rescan_hours);
         self
     }
 }
@@ -298,6 +306,8 @@ pub struct ConfigChange {
     pub save_fat_index: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fat_low_priority: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fat_rescan_hours: Option<u32>,
 }
 
 impl ConfigChange {
@@ -349,9 +359,18 @@ pub enum VolumeChoice {
 #[serde(rename_all = "snake_case")]
 pub enum VolumeChange {
     Choose(VolumeChoice),
+    /// Read every folder again, now and at normal priority.
+    Rescan,
+    /// Stop the read of every folder until [`Self::Resume`], or a start of
+    /// gozd. Changes are followed meanwhile.
+    Pause,
+    Resume,
+    /// Delete what is saved of it: the index, and with the volume not attached
+    /// the choice too. One that is indexed is read again.
+    Forget,
 }
 
-/// An exFAT or FAT32 volume, attached or chosen once.
+/// An exFAT or FAT32 volume that is attached, chosen or saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FatVolume {
@@ -361,13 +380,15 @@ pub struct FatVolume {
     pub serial: u32,
     pub filesystem: String,
     pub label: String,
-    /// Empty while it is not attached.
+    /// Where it is, or was when it was last saved.
     pub mounts: Vec<String>,
     pub removable: bool,
     pub attached: bool,
     pub choice: VolumeChoice,
     /// Whether it is indexed while it is attached.
     pub indexed: bool,
+    /// When its index was saved, a FILETIME; `None` when it is not.
+    pub saved_ft: Option<i64>,
 }
 
 /// Parameters of one search query.
@@ -665,6 +686,8 @@ pub struct WalkInfo {
     /// When the index was last saved to a file, a FILETIME; `None` when it is
     /// in none.
     pub saved_ft: Option<i64>,
+    /// The read of every folder waits for [`VolumeChange::Resume`].
+    pub paused: bool,
 }
 
 /// One optional column of a volume's index.
@@ -1038,6 +1061,7 @@ mod tests {
                     read_folders: 5,
                     of_folders: 9,
                     saved_ft: Some(8),
+                    paused: true,
                 }),
             })
             .collect();

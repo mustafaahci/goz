@@ -29,7 +29,8 @@ pub(crate) fn fat_volumes(volumes: &[FatVolume]) -> String {
         out.push_str("no exFAT or FAT32 volumes\n");
     }
     for v in volumes {
-        let mount = v.mounts.first().map_or("-", String::as_str);
+        let mount = v.mounts.first().filter(|_| v.attached);
+        let mount = mount.map_or("-", String::as_str);
         let kind = if v.removable { "removable" } else { "fixed" };
         let indexed = match (v.indexed, v.attached) {
             (true, true) => "indexed",
@@ -70,6 +71,7 @@ fn volume(out: &mut String, v: &VolumeStatus) {
         let _ = writeln!(out, "           journal max {} MiB", bytes / (1024 * 1024));
     }
     if let Some(w) = &v.walk {
+        let paused = if w.paused { " (paused)" } else { "" };
         let read = match (w.of_folders, w.scanned_ft) {
             (0, Some(_)) => format!(
                 "every folder read in {:.1} s, then followed by change notifications",
@@ -78,11 +80,11 @@ fn volume(out: &mut String, v: &VolumeStatus) {
             (0, None) => "reading every folder".to_string(),
             // The first read does not know how many there are.
             (of, None) => format!(
-                "reading every folder: {} read, {of} found so far",
+                "reading every folder{paused}: {} read, {of} found so far",
                 w.read_folders
             ),
             (of, Some(_)) => format!(
-                "reading every folder again: {} of {of}; results are as it was before",
+                "reading every folder again{paused}: {} of {of}; results are as it was before",
                 w.read_folders
             ),
         };
@@ -249,7 +251,6 @@ mod tests {
             ..FatVolume::default()
         };
         let card = FatVolume {
-            mounts: Vec::new(),
             removable: true,
             attached: false,
             choice: VolumeChoice::Include,

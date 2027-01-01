@@ -81,6 +81,11 @@ pub(crate) struct VolumeState {
     pub saved: Mutex<Option<saved_index::Place>>,
     /// The generation of the index the saved file holds.
     pub saved_generation: AtomicU64,
+    /// Every folder is to be read again, now: somebody waits for it. The tail
+    /// of a walked volume takes it.
+    pub rescan_asked: AtomicBool,
+    /// The read of every folder is to wait.
+    pub paused: AtomicBool,
     pub index: RwLock<VolumeIndex>,
     pub phase: RwLock<VolumePhase>,
     /// Whether the index's last build left sizes and dates unread (the
@@ -151,6 +156,8 @@ impl VolumeState {
             walk_next_id: AtomicU64::new(0),
             saved: Mutex::new(None),
             saved_generation: AtomicU64::new(u64::MAX),
+            rescan_asked: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             index: RwLock::new(VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse())),
             phase: RwLock::new(VolumePhase::Bootstrapping),
             metadata_pending: RwLock::new(false),
