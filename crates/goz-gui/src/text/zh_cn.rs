@@ -743,7 +743,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Check folders at low &disk priority",
         "以低磁盘优先级检查文件夹(&D)",
     ),
-    ("&Check every folder every", "检查所有文件夹的间隔(&C)"),
+    ("&Check all folders every", "检查所有文件夹的间隔(&C)"),
     ("hours (0: only when needed)", "小时(0：仅在需要时)"),
     (
         "Asking gozd for its index settings…",

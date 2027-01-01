@@ -442,7 +442,7 @@ impl Page for FatVolumes {
             .check(LOW_PRIORITY, "Check folders at low &disk priority")
             .control(
                 Class::Static,
-                "&Check every folder every",
+                "&Check all folders every",
                 LABEL,
                 SS_LEFT,
                 0,
