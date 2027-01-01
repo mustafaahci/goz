@@ -311,6 +311,10 @@ impl App {
             let at = after.unwrap_or(usize::MAX);
             usize::try_from(lv::next_item(self.list, at as i32, LVNI_SELECTED)).ok()
         });
+        if blocks.iter().all(|&b| self.model.borrow().holds(b)) {
+            return false;
+        }
+        self.put_off_refresh();
         let (epoch, search, waiting, missing) = {
             let mut m = self.model.borrow_mut();
             // A search on its way replaces these rows, and its own blocks

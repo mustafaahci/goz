@@ -203,6 +203,23 @@ impl App {
         }
     }
 
+    /// The scroll, in pixels, that follows items `moved` places further
+    /// down. In icon view a whole row of cells at a time: what is left over
+    /// counts the next time.
+    pub(super) fn scroll_for(&self, moved: isize) -> i32 {
+        let (per_row, height) = if !self.view.get().thumbnails {
+            (1, self.row_height())
+        } else if let Some(g) = self.grid() {
+            (g.per_row, g.cy)
+        } else {
+            return 0;
+        };
+        let (rows, left) = whole_rows(self.unscrolled.get() + moved as i64, per_row as i64);
+        self.unscrolled.set(left);
+        let dy = rows.saturating_mul(height.into());
+        dy.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+    }
+
     fn list_client(&self) -> RECT {
         win::client_rect(self.list)
     }
@@ -632,6 +649,13 @@ pub(super) struct Grid {
     cy: i32,
 }
 
+/// `places` as the nearest number of rows of `per_row`, and the places left
+/// over.
+fn whole_rows(places: i64, per_row: i64) -> (i64, i64) {
+    let rows = (places + per_row / 2).div_euclid(per_row);
+    (rows, places - rows * per_row)
+}
+
 impl Grid {
     /// Item `index`'s icon rectangle.
     fn icon(&self, index: usize) -> RECT {
@@ -871,6 +895,21 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn files_moved_one_at_a_time_scroll_icon_view_in_the_end() {
+        for per_row in [1, 4, 5] {
+            let (mut scrolled, mut left) = (0, 0);
+            for moved in 1..=40 {
+                let rows;
+                (rows, left) = whole_rows(left + 1, per_row);
+                scrolled += rows;
+                assert_eq!(scrolled * per_row + left, moved);
+                assert!(left.abs() <= per_row / 2);
+            }
+        }
+        assert_eq!(whole_rows(-9, 4), (-2, -1));
     }
 
     #[test]

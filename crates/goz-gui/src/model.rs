@@ -16,6 +16,7 @@ use std::time::Duration;
 use crate::client::{BLOCK_ROWS, Failure, Row, Search};
 use crate::highlight::Highlight;
 use crate::icons::UNSET;
+use crate::window::refresh::Gather;
 
 /// Blocks kept at most: about 4k rows, a little over 1 MB of long paths
 /// (measured: some 270 bytes a row). The screen needs one or two; the rest
@@ -38,6 +39,8 @@ pub struct Pending {
     /// A refresh of the same search: keep the scroll position, and the
     /// selected files (by path, as rows move: `window::reselect`).
     pub keep_place: bool,
+    /// A refresh's blocks, shown once all are here (`window::refresh`).
+    pub gather: Option<Gather>,
 }
 
 pub struct Model {
@@ -171,6 +174,11 @@ impl Model {
             .map(move |(i, row)| (first + i, row))
     }
 
+    /// Every row held, with its index; not a use.
+    pub fn held_rows(&self) -> impl Iterator<Item = (usize, &Row)> {
+        self.blocks.keys().flat_map(|&b| self.block_rows(b))
+    }
+
     /// The blocks covering rows `from..=to` that are neither held nor asked
     /// for yet; they are marked as asked for.
     pub fn missing(&mut self, from: usize, to: usize) -> Vec<u32> {
@@ -299,6 +307,11 @@ impl Model {
             }
         }
         changed
+    }
+
+    /// No block asked for will come: each may be asked for again.
+    pub fn forget_requests(&mut self) {
+        self.requested.clear();
     }
 
     /// A block asked for will not come: it may be asked for again.
@@ -493,6 +506,7 @@ mod tests {
             search: Arc::clone(&m.search),
             highlight: Highlight::default(),
             keep_place: false,
+            gather: None,
         });
         assert!(!m.pinned(3));
     }
@@ -565,6 +579,7 @@ mod tests {
             search: Arc::clone(&m.search),
             highlight: Highlight::default(),
             keep_place: true,
+            gather: None,
         });
         m.total = u64::from(BLOCK_ROWS) * 100;
         assert!(!m.insert(0, rows(&[r"C:\z"]), 0..1));
@@ -583,6 +598,7 @@ mod tests {
             search: Arc::clone(&m.search),
             highlight: Highlight::default(),
             keep_place: true,
+            gather: None,
         });
         assert_eq!(m.partial_failure, None);
         m.total = u64::from(BLOCK_ROWS) * 10;

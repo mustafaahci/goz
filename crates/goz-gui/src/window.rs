@@ -61,6 +61,7 @@ use crate::{
 };
 
 pub use crate::columns::{COL_DATE, COL_EXT, COL_NAME, COL_PATH, COL_SIZE, COL_TYPE};
+use refresh::{Gather, Gathered};
 pub use w9a::WM_INDEX_SET;
 
 mod background;
@@ -83,6 +84,7 @@ mod memory;
 mod nav;
 mod opts;
 mod prefs;
+pub mod refresh;
 mod reselect;
 mod results;
 mod runs;
@@ -477,6 +479,8 @@ pub struct App {
     tabs: RefCell<crate::tabs::TabList<crate::session::View>>,
     /// The list is not painting while a tab's rows come.
     list_frozen: Cell<bool>,
+    /// How many places the files in icon view moved without a scroll yet.
+    unscrolled: Cell<i64>,
     /// Started by File > New Window (`-new-window`): no tray icon,
     /// hotkeys or hand-over; closing it ends it (`newwin.rs`).
     new_window: Cell<bool>,
@@ -1134,6 +1138,7 @@ impl App {
                 s.tabs.max_closed,
             )),
             list_frozen: Cell::new(false),
+            unscrolled: Cell::new(0),
             new_window: Cell::new(false),
             instance: RefCell::new(None),
             instance_key: RefCell::new(String::new()),
@@ -2303,6 +2308,9 @@ impl App {
         if blocks.is_empty() {
             return;
         }
+        if self.put_off_refresh() {
+            self.model.borrow_mut().request(blocks.iter().copied());
+        }
         self.trim_requests(epoch);
         for block in blocks {
             self.worker.push(Job::Block {
@@ -2349,6 +2357,15 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| !p.keep_place)
         {
+            return;
+        }
+        // Nor while another refresh is on its way, which might then never
+        // come: it runs after that one.
+        if keep_place
+            && let Some(p) = &self.model.borrow().pending
+            && let Some(gather) = &p.gather
+        {
+            gather.again.set(true);
             return;
         }
         // Nor while the box holds text typed and not searched yet (search
@@ -2460,6 +2477,7 @@ impl App {
                 o.match_path,
             ),
             keep_place,
+            gather: None,
         });
         self.worker.begin(epoch);
         // A folder chosen in the Folders pane is a search of its own: the
@@ -2496,22 +2514,24 @@ impl App {
             // message; if posting fails it is dropped.
             parcel::post(self.hwnd, WM_REPLY, 0, empty);
         } else {
-            self.worker.push(Job::Block {
-                epoch,
-                block: 0,
-                search: Arc::clone(&search),
-            });
-        }
-        if keep_place && !hidden && refused.is_none() {
-            // Fetch where the user is looking too, so a refresh repaints in
-            // place instead of row by row.
-            let top = self.top_index() as u32;
-            let block = top / BLOCK_ROWS;
-            if block > 0 {
+            let blocks = if keep_place {
+                let mut gather = Gather::default();
+                let blocks = self.refresh_blocks(&mut gather);
+                let mut m = self.model.borrow_mut();
+                // Those of the rows on screen not here yet were just dropped.
+                m.forget_requests();
+                if let Some(p) = &mut m.pending {
+                    p.gather = Some(gather);
+                }
+                blocks
+            } else {
+                vec![0]
+            };
+            for block in blocks {
                 self.worker.push(Job::Block {
                     epoch,
                     block,
-                    search,
+                    search: Arc::clone(&search),
                 });
             }
         }
@@ -2629,6 +2649,23 @@ impl App {
     }
 
     fn on_reply(&self, reply: Reply) {
+        let again = || {
+            let m = self.model.borrow();
+            let gather = m.pending.as_ref().and_then(|p| p.gather.as_ref());
+            gather.is_some_and(|g| g.again.get())
+        };
+        let wanted = again();
+        match self.gather(reply) {
+            Gathered::Alone(reply) => self.take_reply(reply),
+            Gathered::Waiting => return,
+            Gathered::Whole(replies, moved) => self.show_refresh(replies, moved),
+        }
+        if wanted && self.model.borrow().pending.is_none() {
+            self.start_search(true);
+        }
+    }
+
+    fn take_reply(&self, reply: Reply) {
         match reply {
             Reply::Block {
                 epoch,

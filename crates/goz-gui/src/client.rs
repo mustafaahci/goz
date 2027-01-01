@@ -385,7 +385,7 @@ fn event() -> Event {
 }
 
 struct Queue {
-    /// The newest search generation; block jobs of older ones are stale.
+    /// The search wanted; block jobs of any other are stale.
     latest: u64,
     jobs: Vec<Job>,
     quit: bool,
@@ -409,7 +409,7 @@ impl Shared {
 
     fn is_stale(&self, epoch: Option<u64>) -> bool {
         let q = self.lock();
-        q.quit || epoch.is_some_and(|g| g < q.latest)
+        q.quit || epoch.is_some_and(|g| g != q.latest)
     }
 
     fn post(&self, reply: Reply) {
@@ -451,13 +451,13 @@ impl Worker {
         Worker { shared }
     }
 
-    /// Makes `epoch` the newest search: queued blocks of older searches are
-    /// dropped, and one in flight is abandoned.
+    /// Makes `epoch` the search wanted, a new one or the one on screen again:
+    /// queued blocks of any other are dropped, and one in flight is abandoned.
     pub fn begin(&self, epoch: u64) {
         let mut q = self.shared.lock();
         q.latest = epoch;
         q.jobs
-            .retain(|j| !matches!(j, Job::Block { epoch: g, .. } if *g < epoch));
+            .retain(|j| !matches!(j, Job::Block { epoch: g, .. } if *g != epoch));
         self.shared.cancel.set();
     }
 
@@ -672,7 +672,7 @@ fn run(shared: &Shared) {
                 }
                 let latest = q.latest;
                 q.jobs
-                    .retain(|j| !matches!(j, Job::Block { epoch, .. } if *epoch < latest));
+                    .retain(|j| !matches!(j, Job::Block { epoch, .. } if *epoch != latest));
                 // Status first; otherwise the newest block, which is the one
                 // the user scrolled to last.
                 let pick = q

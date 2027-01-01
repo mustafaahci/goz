@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- In a long list, a selected file lost its selection and its preview again and again while files changed elsewhere on the disk, and the list slid by a row for every file added above. Both now stay in place.
+
 ## [0.10.1] - 2027-01-01
 
 ### Fixed
