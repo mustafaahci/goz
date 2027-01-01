@@ -106,8 +106,9 @@ enum Known {
 /// shows.
 ///
 /// Every request (the page asking as it is made, or Apply's change and
-/// read-back) takes the next number, and only the latest one answered
-/// counts: an older answer that comes after it is dropped. The window told
+/// read-back) takes the next number, and only the answer to the last one
+/// started counts: one asked before Apply's change may hold the settings
+/// from before it, whenever it comes. The window told
 /// is the page's as made last, so a page made again while a request is
 /// under way hears of its answer in place of the window it was started
 /// for.
@@ -124,8 +125,9 @@ pub(super) struct Requests<T> {
 }
 
 impl<T> Requests<T> {
-    /// A request starts: its number.
+    /// A request starts: its number. An answer not taken yet is out of date.
     fn start(&mut self) -> u64 {
+        self.answer = None;
         self.started += 1;
         self.started
     }
@@ -160,13 +162,16 @@ impl<T> Requests<T> {
         }
     }
 
-    /// Request `n` answered `got`. Kept unless a later request answered
-    /// first; then the window to tell, if the page has one.
+    /// Request `n` answered `got`. Kept unless a later request was started;
+    /// then the window to tell, if the page has one.
     fn answered(&mut self, n: u64, got: Result<T, String>) -> Option<usize> {
         if n <= self.answered {
             return None;
         }
         self.answered = n;
+        if n < self.started {
+            return None;
+        }
         self.answer = Some(got);
         (self.page != 0).then_some(self.page)
     }
@@ -684,6 +689,28 @@ mod tests {
         assert_eq!(answered(&mut r, second, new), Some(1));
         assert_eq!(answered(&mut r, first, old), None);
         assert_eq!(r.answer, Some(Ok(new)));
+    }
+
+    /// The page asked, then Apply changed the settings: what the page asked
+    /// for is from before, whether it comes now or waits to be taken.
+    #[test]
+    fn an_answer_from_before_apply_is_not_shown() {
+        let old = IndexConfig::default();
+        let mut new = old;
+        new.set(Key::IndexAttributes, true);
+        let mut r = Requests::default();
+        r.made(1);
+        let ask = r.start();
+        let apply = r.start();
+        assert_eq!(answered(&mut r, ask, old), None);
+        assert!(r.answer.is_none() && r.waiting());
+        assert_eq!(answered(&mut r, apply, new), Some(1));
+        assert_eq!(r.answer.take(), Some(Ok(new)));
+
+        let ask = r.start();
+        assert_eq!(answered(&mut r, ask, old), Some(1));
+        r.start();
+        assert!(r.answer.is_none());
     }
 
     #[test]
