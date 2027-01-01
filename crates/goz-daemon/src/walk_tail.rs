@@ -41,6 +41,7 @@ use goz_core::index::{
     Column, Columns, FrnMap, ListedEntry, ListingOutcome, StatInfo, VolumeIndex, WALK_ROOT_FRN,
 };
 use goz_core::notify::{self, Action, Change};
+use goz_core::proto::IndexConfig;
 use goz_core::treesync::{Listing, Timing, TreeSync};
 use goz_core::types::VolumePhase;
 use goz_core::wtf8;
@@ -84,6 +85,9 @@ const DRAIN_EVERY: Duration = Duration::from_millis(100);
 /// spins up needs some of it.
 const READ_LIMIT: Duration = Duration::from_secs(30);
 
+/// The same for a read at low priority, which others can keep from the disk.
+const LOW_READ_LIMIT: Duration = Duration::from_secs(2);
+
 /// A listing is dropped for whoever waits for the folder, but not without end,
 /// or a program that keeps renaming could keep a volume from ever being read:
 /// after this many in a row, over this long, the next one is not. A few come
@@ -118,14 +122,7 @@ pub(crate) fn spawn(state: Arc<VolumeState>) -> io::Result<TailHandle> {
     let root = state.guid.clone();
     tail::spawn_thread(mount, move |stop, pulse| {
         let store = saved_index::store();
-        run(
-            &state,
-            &root,
-            stop,
-            pulse,
-            crate::config::wanted_columns,
-            store,
-        );
+        run(&state, &root, stop, pulse, crate::config::current, store);
     })
 }
 
@@ -136,9 +133,10 @@ fn run(
     root: &str,
     stop: &AtomicBool,
     pulse: &TailPulse,
-    columns: impl Fn() -> Columns,
+    options: impl Fn() -> IndexConfig,
     store: &Store,
 ) {
+    let columns = || Columns::of_config(&options());
     let failed = |what: &str, e: &dyn std::fmt::Display| {
         tracing::warn!(volume = %state.mount_prefix(), error = %e, "{what}; its tail is stopping");
         *state.phase.write() = VolumePhase::Offline;
@@ -202,6 +200,7 @@ fn run(
         sync: TreeSync::new(build, TIMING, 0),
         losses: LossPolicy::default(),
         reading_all: None,
+        pace: None,
         asked_mounted: None,
         gave_way: None,
         waited_for: false,
@@ -222,7 +221,7 @@ fn run(
             Err(e) => return failed("the volume could not be read", &e),
         }
     }
-    let ended = tail.follow(columns);
+    let ended = tail.follow(&options);
     let next_id = tail.sync.next_id();
     state.walk_next_id.store(next_id, Ordering::Release);
     if let Err(e) = ended {
@@ -319,6 +318,9 @@ struct WalkTail<'a> {
     losses: LossPolicy,
     /// When the read of every folder now under way began.
     reading_all: Option<Instant>,
+    /// What tells when a folder of it is read at low priority; `None` when
+    /// none is.
+    pace: Option<Pace>,
     /// When the volume was last asked whether it is still mounted.
     asked_mounted: Option<Instant>,
     /// How many listings in a row were dropped for somebody waiting, and when
@@ -404,12 +406,19 @@ impl WalkTail<'_> {
     }
 
     /// Keeps the index equal to the volume until stopped.
-    fn follow(&mut self, columns: impl Fn() -> Columns) -> Result<()> {
+    fn follow(&mut self, options: &impl Fn() -> IndexConfig) -> Result<()> {
         let mut index = self.state;
         while !self.stopping() {
             self.pulse.beat();
             self.check_mounted()?;
-            self.follow_columns(columns());
+            let options = options();
+            self.follow_columns(Columns::of_config(&options));
+            // Only the first read has somebody waiting for it.
+            if !options.fat_low_priority || self.reading_all.is_none() {
+                self.pace = None;
+            } else if self.pace.is_none() {
+                self.pace = Some(Pace::new(self.now()));
+            }
             if self.losses.take_due(self.now()) {
                 tracing::info!(volume = %self.state.mount_prefix(), "reading every folder again after lost changes");
                 self.read_all();
@@ -518,7 +527,14 @@ impl WalkTail<'_> {
             return Ok(None);
         };
         let losses = self.losses.count;
-        let listing = self.list(index, &job.path)?;
+        let low = job.of_all && self.pace.as_ref().is_some_and(|p| p.low(now));
+        let listing = self.list(index, &job.path, low)?;
+        if job.of_all
+            && listing.is_some()
+            && let Some(pace) = &mut self.pace
+        {
+            pace.done(self.clock.elapsed().as_millis() as u64);
+        }
         self.drain(index, Duration::ZERO)?;
         self.let_through(index)?;
         // With changes lost, the folder's path may name another by now: the
@@ -636,16 +652,21 @@ impl WalkTail<'_> {
         join(&self.root, rel)
     }
 
-    /// Reads one folder; `None` when that was given up. An error is the
-    /// watch's.
-    fn list(&mut self, index: &mut impl IndexAccess, rel: &[u8]) -> Result<Option<Listing>> {
+    /// Reads one folder, at `low` priority if it can; `None` when that was
+    /// given up. An error is the watch's.
+    fn list(
+        &mut self,
+        index: &mut impl IndexAccess,
+        rel: &[u8],
+        low: bool,
+    ) -> Result<Option<Listing>> {
         let path = self.path_of(rel);
         let mut read = None;
         let enough = self.gave_way.is_some_and(|(times, since)| {
             times >= GIVE_WAY_AT_MOST && since.elapsed() >= GIVE_WAY_FOR
         });
         if !enough {
-            read = self.list_giving_way(index, &path)?;
+            read = self.list_giving_way(index, &path, low)?;
         }
         let read = match read {
             Some(read) => read,
@@ -676,11 +697,15 @@ impl WalkTail<'_> {
         &mut self,
         index: &mut impl IndexAccess,
         path: &[u16],
+        low: bool,
     ) -> Result<Option<FolderRead>> {
         let Ok(mut folder) = DirList::open(path) else {
             return Ok(None);
         };
-        let read = self.read_giving_way(index, &mut folder);
+        if low {
+            folder.low_priority();
+        }
+        let read = self.read_giving_way(index, &mut folder, low);
         self.waited_for = folder.close();
         read
     }
@@ -689,6 +714,7 @@ impl WalkTail<'_> {
         &mut self,
         index: &mut impl IndexAccess,
         folder: &mut DirList,
+        low: bool,
     ) -> Result<Option<FolderRead>> {
         let mut entries = Vec::new();
         let losses = self.losses.count;
@@ -709,6 +735,10 @@ impl WalkTail<'_> {
                 Ok(ListRead::Wanted) => {
                     let (times, since) = self.gave_way.unwrap_or((0, Instant::now()));
                     self.gave_way = Some((times + 1, since));
+                    return Ok(Some(FolderRead::GivenUp));
+                }
+                // Kept from the disk, it is read again at normal priority.
+                Ok(ListRead::Idle) if low && got.elapsed() >= LOW_READ_LIMIT => {
                     return Ok(Some(FolderRead::GivenUp));
                 }
                 Ok(ListRead::Idle) if got.elapsed() < READ_LIMIT => {}
@@ -918,6 +948,32 @@ fn phase_of(backlog: Option<u64>, failing: bool, incomplete: bool) -> VolumePhas
     }
 }
 
+/// When a folder of a read of every folder is read at low priority.
+///
+/// Windows serves such a read when the disk has nothing else to do, which on a
+/// busy one can be hardly ever. So a second after the last folder was done the
+/// next is read at normal priority, and the whole read comes to an end.
+struct Pace {
+    /// When the last folder was done, in ms.
+    done: u64,
+}
+
+impl Pace {
+    const NOT_DONE_FOR: u64 = 1_000;
+
+    fn new(now: u64) -> Self {
+        Self { done: now }
+    }
+
+    fn done(&mut self, now: u64) {
+        self.done = now;
+    }
+
+    fn low(&self, now: u64) -> bool {
+        now - self.done < Self::NOT_DONE_FOR
+    }
+}
+
 /// When every folder is read again after changes were lost.
 ///
 /// Changes are lost when something writes heavily, a backup most likely, and
@@ -1052,7 +1108,14 @@ mod tests {
         fn start(&mut self, columns: impl Fn() -> Columns + Send + 'static) {
             let (state, store) = (self.state.clone(), self.store.clone());
             let tail = tail::spawn_thread("X:\\".into(), move |stop, pulse| {
-                run(&state, &state.guid, stop, pulse, columns, &store);
+                let options = || {
+                    let columns = columns();
+                    IndexConfig {
+                        index_date_created: columns.contains(Column::DateCreated),
+                        ..IndexConfig::default()
+                    }
+                };
+                run(&state, &state.guid, stop, pulse, options, &store);
             });
             self.tail = Some(tail.unwrap());
         }
@@ -1147,6 +1210,7 @@ mod tests {
             sync: TreeSync::new(1, TIMING, 0),
             losses: LossPolicy::default(),
             reading_all: None,
+            pace: None,
             asked_mounted: None,
             gave_way: None,
             waited_for: false,
@@ -1529,7 +1593,7 @@ mod tests {
         let mut index = tail.state;
         for folder in ["docs", "docs\\deep", ""] {
             let path = tail.path_of(folder.as_bytes());
-            let guarded = tail.list_giving_way(&mut index, &path).unwrap();
+            let guarded = tail.list_giving_way(&mut index, &path, true).unwrap();
             let plain = tail.list_plainly(&mut index, &path).unwrap();
             let (Some(FolderRead::All(guarded)), FolderRead::All(plain)) = (guarded, plain) else {
                 panic!("{folder} was not read");
@@ -1538,10 +1602,10 @@ mod tests {
         }
         // Listed though somebody waits, once that has gone on for too long.
         tail.gave_way = Some((GIVE_WAY_AT_MOST, Instant::now() - GIVE_WAY_FOR));
-        assert!(tail.list(&mut index, b"docs").unwrap().is_some());
+        assert!(tail.list(&mut index, b"docs", false).unwrap().is_some());
         assert_eq!(tail.gave_way, None);
         for gone in ["none", "docs\\a.txt"] {
-            let listing = tail.list(&mut index, gone.as_bytes()).unwrap();
+            let listing = tail.list(&mut index, gone.as_bytes(), false).unwrap();
             assert!(matches!(listing, Some(Listing::Gone)), "{gone}");
         }
     }
@@ -1674,6 +1738,16 @@ mod tests {
         const { assert!(CATCH_UP_GRACE >= 2 * TIMING.max_delay) };
         // It waits no longer than the supervisor thinks a live tail may.
         const { assert!(IDLE_POLL.as_millis() < 1000) };
+    }
+
+    /// Low while folders keep getting done, normal once none is for a second.
+    #[test]
+    fn a_folder_that_waited_is_read_at_normal_priority() {
+        let mut p = Pace::new(5_000);
+        assert!(p.low(5_000) && p.low(5_999));
+        assert!(!p.low(6_000) && !p.low(60_000));
+        p.done(60_500);
+        assert!(p.low(61_000) && !p.low(61_500));
     }
 
     #[test]

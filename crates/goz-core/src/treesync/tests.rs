@@ -644,6 +644,22 @@ fn folders_with_the_newest_files_are_read_first() {
     r.check();
 }
 
+/// Changes without end do not hold up the read of every folder.
+#[test]
+fn a_full_read_goes_on_while_folders_change() {
+    let (mut r, [docs, ..]) = Run::sample(Style::Fat);
+    r.sync.resync(&r.index, r.now);
+    let mut turns = 0;
+    while !r.sync.is_built() {
+        r.fs.create(docs, &format!("{turns}"), false);
+        r.drain(1);
+        r.now += TIMING.max_delay;
+        r.turn(usize::MAX, |_, _| {});
+        turns += 1;
+    }
+    assert!((20..50).contains(&turns), "{turns}");
+}
+
 /// The first read counts what it finds, a later one knows how many there are;
 /// a folder found, or gone, on the way changes neither end of it.
 #[test]

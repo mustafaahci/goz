@@ -55,6 +55,8 @@ pub struct Timing {
 pub struct Job {
     /// Its path from the volume's root, WTF-8; empty for the root.
     pub path: Vec<u8>,
+    /// It is read because every folder is, not for a change in it.
+    pub of_all: bool,
 }
 
 /// What reading a folder gave.
@@ -67,6 +69,10 @@ pub enum Listing {
     /// until it is read.
     Failed,
 }
+
+/// How many changed folders are read before one of the read of every folder:
+/// a disk written to without end must not keep that from ending.
+const CHANGED_IN_A_ROW: u32 = 8;
 
 /// The folder being read.
 struct Reading {
@@ -136,6 +142,8 @@ pub struct TreeSync {
     fresh: Vec<(Frn, u64)>,
     /// How many were ever in `fresh` since the read of every folder began.
     found: usize,
+    /// How many changed folders were read since the last of `fresh`.
+    changed_in_a_row: u32,
     reading: Option<Reading>,
     /// The old name of a rename whose new name is in the next buffer.
     renamed_old: Option<(Vec<u8>, u64)>,
@@ -156,6 +164,7 @@ impl TreeSync {
             waiting: Waiting::default(),
             fresh: vec![(WALK_ROOT_FRN, now)],
             found: 1,
+            changed_in_a_row: 0,
             reading: None,
             renamed_old: None,
             failed_in_a_row: 0,
@@ -256,12 +265,16 @@ impl TreeSync {
         loop {
             // Changed folders first: they are few, and a long walk of new
             // ones must not hold them up.
-            let due = self.waiting.by_due.first().filter(|(due, _)| *due <= now);
+            let turn = self.changed_in_a_row < CHANGED_IN_A_ROW || self.fresh.is_empty();
+            let due = self.waiting.by_due.first();
+            let due = due.filter(|(due, _)| turn && *due <= now);
             let (folder, since, fresh) = if let Some(&(_, folder)) = due {
                 let since = self.waiting.remove(folder).unwrap_or(now);
+                self.changed_in_a_row += 1;
                 (folder, since, false)
             } else {
                 let (folder, since) = self.fresh.pop()?;
+                self.changed_in_a_row = 0;
                 (folder, since, true)
             };
             let Some(idx) = index.head_of(folder) else {
@@ -276,7 +289,10 @@ impl TreeSync {
                 fresh,
                 stale: false,
             });
-            return Some(Job { path });
+            return Some(Job {
+                path,
+                of_all: fresh,
+            });
         }
     }
 

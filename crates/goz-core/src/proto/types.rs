@@ -131,8 +131,9 @@ pub mod feature {
     /// The option `save_fat_index` is understood, and `WalkInfo` says how far
     /// a read of every folder is and when the index was saved.
     pub const SAVED_VOLUMES: &str = "volumes:saved";
-    /// `Request::Volumes`, `Request::ChangeVolume` and the option
-    /// `auto_include_removable_fat_volumes` are understood.
+    /// `Request::Volumes`, `Request::ChangeVolume` and the options
+    /// `auto_include_removable_fat_volumes` and `fat_low_priority` are
+    /// understood.
     pub const CHOOSE_VOLUMES: &str = "volumes:choose";
     /// `Request::GetConfig` and `Request::SetConfig` are understood.
     pub const CONFIG: &str = "config";
@@ -164,6 +165,9 @@ pub struct IndexConfig {
     /// Keep the index of such a volume in a file, so that it can be searched
     /// at once after a start. Not one of Everything's names.
     pub save_fat_index: bool,
+    /// Check every folder of such a volume at low disk priority. Not one of
+    /// Everything's names.
+    pub fat_low_priority: bool,
 }
 
 impl Default for IndexConfig {
@@ -185,13 +189,14 @@ impl Default for IndexConfig {
             index_fat_volumes: false,
             auto_include_removable_fat_volumes: false,
             save_fat_index: true,
+            fat_low_priority: true,
         }
     }
 }
 
 /// Every option's key, Everything's spelling, in the order the options
 /// page lists them.
-pub const CONFIG_KEYS: [&str; 14] = [
+pub const CONFIG_KEYS: [&str; 15] = [
     "index_folder_size",
     "index_date_created",
     "fast_date_created_sort",
@@ -206,6 +211,7 @@ pub const CONFIG_KEYS: [&str; 14] = [
     "index_fat_volumes",
     "auto_include_removable_fat_volumes",
     "save_fat_index",
+    "fat_low_priority",
 ];
 
 impl IndexConfig {
@@ -240,6 +246,7 @@ impl IndexConfig {
             "index_fat_volumes" => &mut self.index_fat_volumes,
             "auto_include_removable_fat_volumes" => &mut self.auto_include_removable_fat_volumes,
             "save_fat_index" => &mut self.save_fat_index,
+            "fat_low_priority" => &mut self.fat_low_priority,
             _ => return None,
         })
     }
@@ -289,6 +296,8 @@ pub struct ConfigChange {
     pub auto_include_removable_fat_volumes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_fat_index: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fat_low_priority: Option<bool>,
 }
 
 impl ConfigChange {
@@ -317,6 +326,7 @@ impl ConfigChange {
             "index_fat_volumes" => &mut self.index_fat_volumes,
             "auto_include_removable_fat_volumes" => &mut self.auto_include_removable_fat_volumes,
             "save_fat_index" => &mut self.save_fat_index,
+            "fat_low_priority" => &mut self.fat_low_priority,
             _ => return None,
         })
     }
@@ -870,7 +880,8 @@ mod tests {
                 "index_folder_size",
                 "fast_size_sort",
                 "fast_date_modified_sort",
-                "save_fat_index"
+                "save_fat_index",
+                "fat_low_priority"
             ]
         );
         let changed = defaults.with(&change);

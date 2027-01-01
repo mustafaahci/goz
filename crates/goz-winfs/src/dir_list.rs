@@ -21,8 +21,9 @@ use windows_sys::Win32::Foundation::{
     STATUS_SUCCESS, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_IO_PRIORITY_HINT_INFO,
+    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileIoPriorityHintInfo, IoPriorityHintVeryLow, OPEN_EXISTING, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, DeviceIoControl, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
@@ -137,6 +138,30 @@ impl DirList {
         }
         list.guard(REQUEST_OPLOCK_INPUT_FLAG_REQUEST)?;
         Ok(list)
+    }
+
+    /// Has the disk do everything else first. A request a filesystem ignores
+    /// is none that fails: the folder is then read as any other.
+    pub fn low_priority(&self) {
+        /// The call wants 8-byte alignment, more than the type's own.
+        #[repr(C, align(8))]
+        struct Aligned {
+            hint: FILE_IO_PRIORITY_HINT_INFO,
+        }
+        let info = Aligned {
+            hint: FILE_IO_PRIORITY_HINT_INFO {
+                PriorityHint: IoPriorityHintVeryLow,
+            },
+        };
+        // SAFETY: `dir` is a live handle, `hint` is readable for its size.
+        unsafe {
+            SetFileInformationByHandle(
+                self.dir,
+                FileIoPriorityHintInfo,
+                (&raw const info.hint).cast(),
+                size_of_val(&info.hint) as u32,
+            );
+        }
     }
 
     /// Requests the oplock, or with the `ACK` flag answers its break by asking
@@ -399,6 +424,9 @@ mod tests {
         // At any point of a listing, with the oplock pending or not.
         for reads in 0..50 {
             let mut list = open(&dir.0.join("top").join("sub")).unwrap();
+            if reads % 2 == 0 {
+                list.low_priority();
+            }
             for _ in 0..reads % 5 {
                 list.next(Duration::ZERO).unwrap();
             }
