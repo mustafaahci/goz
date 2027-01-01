@@ -39,6 +39,9 @@ fn sort_key(id: u16) -> SortKey {
         menu::SORT_NAME => SortKey::Name,
         menu::SORT_PATH => SortKey::Path,
         menu::SORT_SIZE => SortKey::Size,
+        menu::SORT_EXT => SortKey::Extension,
+        menu::SORT_TYPE => SortKey::Type,
+        menu::SORT_KIND => SortKey::Kind,
         _ => SortKey::DateModified,
     }
 }
@@ -49,9 +52,11 @@ fn sort_id(key: SortKey) -> u16 {
         SortKey::Path => menu::SORT_PATH,
         SortKey::Size => menu::SORT_SIZE,
         SortKey::DateModified => menu::SORT_DATE,
+        SortKey::Extension => menu::SORT_EXT,
+        SortKey::Type => menu::SORT_TYPE,
+        SortKey::Kind => menu::SORT_KIND,
         // W9: sorted by a header click; none of View > Sort By's.
-        SortKey::Extension
-        | SortKey::DateCreated
+        SortKey::DateCreated
         | SortKey::DateAccessed
         | SortKey::Attributes
         | SortKey::DateRecentlyChanged => 0,
@@ -71,6 +76,7 @@ const ACTIONS: &[u16] = &[
     menu::COPY_DATE,
     menu::COPY_EXT,
     menu::COPY_TYPE,
+    menu::COPY_KIND,
     menu::COPY_TSV,
     menu::COPY,
     menu::CUT,
@@ -174,6 +180,7 @@ impl App {
             menu::COPY_DATE => self.copy(Field::DateModified),
             menu::COPY_EXT => self.copy(Field::Extension),
             menu::COPY_TYPE => self.copy(Field::Type),
+            menu::COPY_KIND => self.copy(Field::Kind),
             menu::COPY_TSV => self.copy(Field::Tsv(self.layout.get())),
             menu::COPY => self.copy_files(Effect::Copy),
             menu::CUT => self.copy_files(Effect::Move),
@@ -220,6 +227,9 @@ impl App {
                 self.start_search(!self.search_is_dirty());
             }
             menu::SIZE_ALL_COLUMNS_TO_FIT => self.size_all_columns_to_fit(),
+            menu::SORT_EXT => self.sort_by_new_column(crate::columns::COL_EXT),
+            menu::SORT_TYPE => self.sort_by_new_column(crate::columns::COL_TYPE),
+            menu::SORT_KIND => self.sort_by_new_column(crate::columns::COL_KIND),
             menu::SORT_NAME | menu::SORT_PATH | menu::SORT_SIZE | menu::SORT_DATE => {
                 self.sort_by_key(sort_key(id));
             }
@@ -439,7 +449,12 @@ impl App {
     pub(super) fn first_sort(&self, key: SortKey) -> SortSpec {
         let ui = self.ui();
         let descending = match key {
-            SortKey::Name | SortKey::Path | SortKey::Extension | SortKey::Attributes => false,
+            SortKey::Name
+            | SortKey::Path
+            | SortKey::Extension
+            | SortKey::Type
+            | SortKey::Kind
+            | SortKey::Attributes => false,
             SortKey::Size => ui.size_descending.on(),
             SortKey::DateModified
             | SortKey::DateCreated
@@ -579,6 +594,9 @@ mod tests {
             menu::SORT_NAME,
             menu::SORT_PATH,
             menu::SORT_SIZE,
+            menu::SORT_EXT,
+            menu::SORT_TYPE,
+            menu::SORT_KIND,
             menu::SORT_DATE,
         ] {
             assert_eq!(sort_id(sort_key(id)), id);

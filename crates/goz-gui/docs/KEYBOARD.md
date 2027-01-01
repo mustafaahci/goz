@@ -42,7 +42,7 @@ goz-gui's default keys, most of them Everything's. Back to the [README](../READM
 | Ctrl+Shift+K | Organize filters |
 | F11 | Fullscreen |
 | Alt+1 / 2 / 3 / 4 | Window size: small, medium, large, fit to the columns |
-| Ctrl+1 / 2 / 3 / 6 | Sort by name / path / size / date modified (again to reverse) |
+| Ctrl+1 / 2 / 3 / 4 / 5 / 6 | Sort by name / path / size / extension / type / date modified (again to reverse) |
 | Ctrl+I / Ctrl+U | Match case / match path |
 | Alt+Left / Alt+Right, mouse back / forward | Previous / next search, with its options and sort |
 | Alt+Home | Home: the empty search by default (see Settings) |

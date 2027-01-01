@@ -327,7 +327,9 @@ pub fn row(app: &App, dis: &DRAWITEMSTRUCT) {
             // W9: Date Created, Date Accessed, Attributes and Date
             // Recently Changed, as the row's source gave them or (rows
             // of the index) as the disk says, read off this thread.
-            c if crate::columns::is_date(c) || c == crate::columns::COL_ATTRIB => {
+            c if crate::columns::is_date(c)
+                || matches!(c, crate::columns::COL_ATTRIB | crate::columns::COL_KIND) =>
+            {
                 app.wanted_props(&m, row, c, index);
                 scratch.text.clear();
                 copytext::push(row, copytext::Field::of_column(c), &mut scratch.text);

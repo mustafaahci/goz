@@ -7,7 +7,7 @@
 //! Name is always shown (Everything has no `name_column_visible`); the
 //! others can be removed and shown again. Extension, Type and wave 9's
 //! Date Created, Date Accessed, Attributes and Date Recently Changed start
-//! hidden, as in Everything.
+//! hidden, as in Everything; so does goz-gui's own Kind.
 
 /// The columns, by id. An id is also the column's place in Everything's
 /// default order (its `*_column_pos` when nothing was moved).
@@ -26,7 +26,9 @@ pub const COL_CREATED: usize = 6;
 pub const COL_ACCESSED: usize = 7;
 pub const COL_ATTRIB: usize = 8;
 pub const COL_RECENT: usize = 9;
-pub const COLS: usize = 10;
+/// What a file is: a picture, a document (`filetype::kind`).
+pub const COL_KIND: usize = 10;
+pub const COLS: usize = 11;
 /// The most columns the list has.
 pub const LIST_COLS: usize = COLS;
 
@@ -41,6 +43,7 @@ pub const TITLES: [&str; COLS] = [
     "Date Accessed",
     "Attributes",
     "Date Recently Changed",
+    "Kind",
 ];
 
 /// A list column's title.
@@ -74,14 +77,15 @@ const KEYS: [&str; COLS] = [
     "date_accessed",
     "attribute",
     "date_recently_changed",
+    "kind",
 ];
 
 /// Everything's default widths, at 96 DPI.
-pub const DEFAULT_WIDTHS: [i32; COLS] = [256, 256, 96, 96, 153, 153, 153, 153, 70, 153];
+pub const DEFAULT_WIDTHS: [i32; COLS] = [256, 256, 96, 96, 153, 153, 153, 153, 70, 153, 96];
 
 /// Whether each column is shown when the file does not say.
 const DEFAULT_SHOWN: [bool; COLS] = [
-    true, true, true, false, false, true, false, false, false, false,
+    true, true, true, false, false, true, false, false, false, false, false,
 ];
 
 /// The widest a column is kept; wider values in the file are taken as this.
@@ -135,6 +139,7 @@ impl Default for Layout {
                 COL_ACCESSED,
                 COL_ATTRIB,
                 COL_RECENT,
+                COL_KIND,
             ],
             shown: 4,
         }

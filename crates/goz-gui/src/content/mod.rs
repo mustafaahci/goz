@@ -116,7 +116,8 @@ fn too_many() -> String {
 /// CLI's order for the same search: the sort's value (unknown last), then
 /// the folded name, then the folded path; a path sort by folder, part by
 /// part, then name; Extension by gozd's groups (folders, files without
-/// one, then by extension); a file list's Date Created sort (`created`) by
+/// one, then by extension); Type and Kind by what their columns show; a
+/// file list's Date Created sort (`created`) by
 /// its date; the whole order reversed for a descending sort. The rows
 /// carry the sort's column (`Search::want`, `content_run`).
 fn sort_candidates(
@@ -126,7 +127,7 @@ fn sort_candidates(
     created: Option<goz_core::types::SortDir>,
 ) {
     use goz_core::fold::fold_into;
-    use goz_core::query::{extension_key, mtime_key, size_key, sort_extension};
+    use goz_core::query::{LabelOrder, extension_key, mtime_key, size_key, sort_extension};
     use goz_core::types::{SortDir, SortKey};
     let (key, dir) = match created {
         Some(dir) => (SortKey::DateCreated, dir),
@@ -134,6 +135,11 @@ fn sort_candidates(
     };
     /// The sort's value, then three byte strings, as `sort_items` keys.
     type SortKey4 = (u64, Vec<u8>, Vec<u8>, Vec<u8>);
+    let labels = match created {
+        Some(_) => None,
+        None => crate::filetype::labels(sort),
+    };
+    let labels = labels.map(|l| LabelOrder::new(&l)).unwrap_or_default();
     let mut keyed: Vec<(SortKey4, usize)> = rows
         .iter()
         .enumerate()
@@ -159,6 +165,11 @@ fn sort_candidates(
                 SortKey::Attributes => {
                     let known = more.attrib().map(goz_core::output::attribute_sort_key);
                     (size_key(known, dir), Vec::new(), name, Vec::new())
+                }
+                SortKey::Type | SortKey::Kind => {
+                    let label = labels.key(&name, row.is_dir);
+                    let group = u64::from(label.is_some());
+                    (group, label.unwrap_or_default(), name, Vec::new())
                 }
                 SortKey::Extension => {
                     let ext = sort_extension(&name, row.is_dir).to_vec();

@@ -188,7 +188,7 @@ impl Filter {
     }
 
     /// The extensions the filter keeps, `;`-separated.
-    fn extensions(self) -> Option<&'static str> {
+    pub fn extensions(self) -> Option<&'static str> {
         match self {
             Filter::Audio => Some(AUDIO),
             Filter::Compressed => Some(COMPRESSED),

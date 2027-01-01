@@ -223,6 +223,8 @@ pub fn sort_name(key: SortKey) -> &'static str {
         // W9: the keys gozd sorts by once it lists them (Everything's
         // titles for them).
         SortKey::Extension => "Extension",
+        SortKey::Type => "Type",
+        SortKey::Kind => "Kind",
         SortKey::DateCreated => "Date Created",
         SortKey::DateAccessed => "Date Accessed",
         SortKey::Attributes => "Attributes",
@@ -230,9 +232,9 @@ pub fn sort_name(key: SortKey) -> &'static str {
     }
 }
 
-/// W9: every sort key, the menu's four and the keys a newer gozd sorts by,
+/// W9: every sort key, the menu's and the keys a newer gozd sorts by,
 /// which the settings file and the session keep as they were chosen.
-pub const ALL_SORT_KEYS: [SortKey; 9] = [
+pub const ALL_SORT_KEYS: [SortKey; 11] = [
     SortKey::Name,
     SortKey::Path,
     SortKey::Size,
@@ -242,6 +244,8 @@ pub const ALL_SORT_KEYS: [SortKey; 9] = [
     SortKey::DateAccessed,
     SortKey::Attributes,
     SortKey::DateRecentlyChanged,
+    SortKey::Type,
+    SortKey::Kind,
 ];
 
 /// W9: the sort key named `name`, in any case, of [`ALL_SORT_KEYS`].
@@ -253,10 +257,13 @@ pub fn any_sort_key(name: &str) -> Option<SortKey> {
 }
 
 /// The sort keys, in the menu's order.
-pub const SORT_KEYS: [SortKey; 4] = [
+pub const SORT_KEYS: [SortKey; 7] = [
     SortKey::Name,
     SortKey::Path,
     SortKey::Size,
+    SortKey::Extension,
+    SortKey::Type,
+    SortKey::Kind,
     SortKey::DateModified,
 ];
 
@@ -270,7 +277,7 @@ pub fn sort_key(name: &str) -> Option<SortKey> {
 
 /// The fields the bookmark editor shows and gives back, as their columns
 /// hold them, so that what goz-gui cannot show (an Everything filter it
-/// lacks, a sort by Extension) goes back unchanged.
+/// lacks, a sort by Run Count) goes back unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fields {
     pub name: String,
@@ -402,7 +409,7 @@ impl Bookmark {
     }
 
     /// The options the bookmark sets. A filter or sort goz-gui does not
-    /// have (one of the user's own Everything filters, a sort by Extension)
+    /// have (one of the user's own Everything filters, a sort by Run Count)
     /// leaves the one in force.
     pub fn settings(&self) -> Settings {
         let sort = sort_key(&self.values[SORT].text).map(|key| SortSpec {
@@ -937,7 +944,7 @@ mod tests {
     fn options_as_everything_reads_them() {
         // Empty is "(No change)"; any number but 0 is on, as atoi reads it.
         let text = "Name,Case,Path,Filter,Sort,Descending,Search\r\n\
-                    a,,,\"Pictures\",\"Extension\",1,\r\n\
+                    a,,,\"Pictures\",\"Run Count\",1,\r\n\
                     b,2,0,\" video \",\"PATH\",0,\"\"\r\n\
                     c,x,1,,\"size\",,x\r\n";
         let list = Bookmarks::parse(text.as_bytes()).expect("parses");
@@ -970,7 +977,7 @@ mod tests {
     #[test]
     fn the_editor_changes_only_what_it_changed() {
         let text = format!(
-            "{}\r\n\"Pics\",0,\"\",,1,1,0,0,0,0,0,0,\"*.jpg\",\"Pictures\",\"\",\"Extension\",1,\
+            "{}\r\n\"Pics\",0,\"\",,1,1,0,0,0,0,0,0,\"*.jpg\",\"Pictures\",\"\",\"Run Count\",1,\
              3,,,,0,,,\"pic.ico\"\r\n",
             COLUMNS.join(",")
         );
@@ -985,7 +992,7 @@ mod tests {
                 match_case: None,
                 match_path: Some(true),
                 filter: "Pictures".into(),
-                sort: "Extension".into(),
+                sort: "Run Count".into(),
                 descending: true,
             }
         );
@@ -1006,7 +1013,7 @@ mod tests {
         assert_eq!(
             out.lines().nth(1),
             Some(
-                "\"Photos\",0,\"\",0,1,1,0,0,0,0,0,0,,\"Pictures\",\"\",\"Extension\",1,3,,,,0,,,\
+                "\"Photos\",0,\"\",0,1,1,0,0,0,0,0,0,,\"Pictures\",\"\",\"Run Count\",1,3,,,,0,,,\
                  \"pic.ico\""
             )
         );

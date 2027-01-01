@@ -687,10 +687,10 @@ mod tests {
         assert_eq!(shown[2], (ID_DIR, "Descending".to_owned(), true));
         // One goz-gui lacks: as the bookmark has it, as its list will.
         let theirs = editor(Fields {
-            sort: "Extension".into(),
+            sort: "Run Count".into(),
             ..Fields::default()
         });
-        assert_eq!(texts(&theirs)[1], (ID_SORT, "Extension".to_owned(), true));
+        assert_eq!(texts(&theirs)[1], (ID_SORT, "Run Count".to_owned(), true));
         // Each where its list goes.
         let places: Vec<Units> = none.last_row_look().iter().map(|r| r.1).collect();
         assert_eq!(places, [FILTER, SORT, DIR]);
@@ -708,9 +708,9 @@ mod tests {
         let size = Choices::new(known, " size ");
         assert_eq!((size.selected, size.label().as_str()), (3, "大小"));
         assert_eq!(size.value(3), " size ");
-        let other = Choices::new(known, "Extension");
-        assert_eq!((other.selected, other.label().as_str()), (5, "Extension"));
-        assert_eq!(other.value(5), "Extension");
+        let other = Choices::new(known, "Run Count");
+        assert_eq!((other.selected, other.label().as_str()), (5, "Run Count"));
+        assert_eq!(other.value(5), "Run Count");
         assert_eq!(other.value(3), "Size");
         assert_eq!(other.value(0), "");
         for v in [None, Some(true), Some(false)] {

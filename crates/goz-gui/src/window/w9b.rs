@@ -8,8 +8,8 @@
 //!   says) instead of every 2 s. Any failure of it (gozd gone, its caps, a
 //!   gozd without the feature) and polling takes over at once; a gozd that
 //!   still lists "watch" is watched again a minute later.
-//! - **Sorts**: a header click on Extension, Date Created, Date Accessed,
-//!   Attributes or Date Recently Changed sorts by gozd's key when gozd
+//! - **Sorts**: a header click on Extension, Type, Kind, Date Created, Date
+//!   Accessed, Attributes or Date Recently Changed sorts by gozd's key when gozd
 //!   lists it (`sort:extension` and so on); an open file list sorts by them
 //!   itself.
 //! - **Columns** (`"columns"`): the wave 9 columns come with gozd's rows
@@ -97,6 +97,8 @@ pub(super) fn live_step(
 pub(super) fn new_sort_key(col: usize) -> Option<SortKey> {
     Some(match col {
         columns::COL_EXT => SortKey::Extension,
+        columns::COL_TYPE => SortKey::Type,
+        columns::COL_KIND => SortKey::Kind,
         COL_CREATED => SortKey::DateCreated,
         COL_ACCESSED => SortKey::DateAccessed,
         COL_ATTRIB => SortKey::Attributes,
@@ -293,11 +295,14 @@ mod tests {
         assert_eq!(new_sort_key(COL_CREATED), Some(SortKey::DateCreated));
         assert_eq!(new_sort_key(columns::COL_EXT), Some(SortKey::Extension));
         assert_eq!(new_sort_key(COL_RECENT), Some(SortKey::DateRecentlyChanged));
-        assert_eq!(new_sort_key(columns::COL_TYPE), None);
+        assert_eq!(new_sort_key(columns::COL_TYPE), Some(SortKey::Type));
+        assert_eq!(new_sort_key(columns::COL_KIND), Some(SortKey::Kind));
         assert_eq!(new_sort_key(columns::COL_NAME), None);
         // Each key's feature is the one the header names when it is missing.
         for col in [
             columns::COL_EXT,
+            columns::COL_TYPE,
+            columns::COL_KIND,
             COL_CREATED,
             COL_ACCESSED,
             COL_ATTRIB,

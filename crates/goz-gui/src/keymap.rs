@@ -562,6 +562,16 @@ pub const COMMANDS: &[Command] = &[
         menu::SORT_DESC,
     ),
     c(
+        "view_sort_by_extension_keys",
+        "View | Sort By | Extension",
+        menu::SORT_EXT,
+    ),
+    c(
+        "view_sort_by_kind_keys",
+        "View | Sort By | Kind",
+        menu::SORT_KIND,
+    ),
+    c(
         "view_sort_by_name_keys",
         "View | Sort By | Name",
         menu::SORT_NAME,
@@ -575,6 +585,11 @@ pub const COMMANDS: &[Command] = &[
         "view_sort_by_size_keys",
         "View | Sort By | Size",
         menu::SORT_SIZE,
+    ),
+    c(
+        "view_sort_by_type_keys",
+        "View | Sort By | Type",
+        menu::SORT_TYPE,
     ),
     c(
         "view_status_bar_keys",

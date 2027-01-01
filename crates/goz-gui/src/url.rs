@@ -228,7 +228,8 @@ mod tests {
             parse("goz:x?regex").unwrap_err(),
             "goz: URL option regex is not one goz-gui knows"
         );
-        assert!(parse("goz:x?sort=type").unwrap_err().contains("type"));
+        assert_eq!(parse("goz:x?sort=type").unwrap().sort, Some(SortKey::Type));
+        assert!(parse("goz:x?sort=owner").unwrap_err().contains("owner"));
         assert!(
             parse("goz:x?filter=pictures")
                 .unwrap_err()

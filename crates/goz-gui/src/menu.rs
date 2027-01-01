@@ -41,6 +41,8 @@ pub const COPY_EXT: u16 = 1015;
 pub const COPY_TYPE: u16 = 1016;
 /// Every result to a file; again while one runs, stops it.
 pub const EXPORT: u16 = 1017;
+/// Copy Property's Kind, as `COPY_EXT`.
+pub const COPY_KIND: u16 = 1018;
 
 // Edit, and keys with no menu item.
 pub const SELECT_ALL: u16 = 1100;
@@ -64,6 +66,9 @@ pub const SORT_NAME: u16 = 1210;
 pub const SORT_PATH: u16 = 1211;
 pub const SORT_SIZE: u16 = 1212;
 pub const SORT_DATE: u16 = 1213;
+pub const SORT_EXT: u16 = 1214;
+pub const SORT_TYPE: u16 = 1215;
+pub const SORT_KIND: u16 = 1216;
 pub const SORT_ASC: u16 = 1220;
 pub const SORT_DESC: u16 = 1221;
 pub const THEME_USER_DEFAULT: u16 = 1230;
@@ -79,10 +84,10 @@ pub const VIEW_MEDIUM: u16 = 1282;
 pub const VIEW_DETAILS: u16 = 1283;
 
 // The header's menu; each column is COLUMN_FIRST + its id (wave 9: in
-// its range, 5150..5199, as the columns grew from six to ten).
+// its range, 5150..5199, as the columns grew past six).
 pub const COLUMN_FIRST: u16 = 5150;
 /// Wave 9: the header menu's Organize Columns...
-pub const ORGANIZE_COLUMNS: u16 = 5160;
+pub const ORGANIZE_COLUMNS: u16 = 5190;
 pub const RESET_COLUMNS: u16 = 1259;
 /// The column right-clicked, as wide as its text in view.
 pub const SIZE_COLUMN_TO_FIT: u16 = 1260;
@@ -487,6 +492,9 @@ fn sort_menu() -> HMENU {
         Radio(SORT_NAME, "Name\tCtrl+1"),
         Radio(SORT_PATH, "Path\tCtrl+2"),
         Radio(SORT_SIZE, "Size\tCtrl+3"),
+        Radio(SORT_EXT, "Extension\tCtrl+4"),
+        Radio(SORT_TYPE, "Type\tCtrl+5"),
+        Radio(SORT_KIND, "Kind"),
         Radio(SORT_DATE, "Date Modified\tCtrl+6"),
         Sep,
         Radio(SORT_ASC, "&Ascending"),
@@ -496,7 +504,7 @@ fn sort_menu() -> HMENU {
 
 /// Rebuilds the File menu: Export..., the items that act on the selection
 /// only while there is one (Create Shortcut among them), then Exit. Copy
-/// Property has Extension and Type while `shown` (by column id) says those
+/// Property has Extension, Type and Kind while `shown` (by column id) says those
 /// columns are on the list.
 pub fn fill_file(file: HMENU, selection: bool, shown: &[bool; COLS]) {
     truncate(file, 0);
@@ -513,6 +521,9 @@ pub fn fill_file(file: HMENU, selection: bool, shown: &[bool; COLS]) {
         }
         if shown[columns::COL_TYPE] {
             items.push(Cmd(COPY_TYPE, "Type"));
+        }
+        if shown[columns::COL_KIND] {
+            items.push(Cmd(COPY_KIND, "Kind"));
         }
         items.extend([
             Cmd(COPY_DATE, "Date Modified"),
@@ -687,7 +698,13 @@ pub fn update(menu: HMENU, s: &State) {
     check(menu, MATCH_PATH, s.match_path);
     let filters: Vec<u16> = Filter::all().into_iter().map(Filter::menu_id).collect();
     radio(menu, &filters, s.filter.menu_id());
-    radio(menu, &[SORT_NAME, SORT_PATH, SORT_SIZE, SORT_DATE], s.sort);
+    radio(
+        menu,
+        &[
+            SORT_NAME, SORT_PATH, SORT_SIZE, SORT_EXT, SORT_TYPE, SORT_KIND, SORT_DATE,
+        ],
+        s.sort,
+    );
     radio(
         menu,
         &[SORT_ASC, SORT_DESC],
@@ -862,7 +879,7 @@ const _: () = {
     assert!(COLUMN_FIRST >= 5150 && ORGANIZE_COLUMNS < 5200);
     assert!(RESET_COLUMNS < SIZE_COLUMN_TO_FIT);
     assert!(REMOVE_COLUMN < MATCH_CASE);
-    assert!(DELETE_PERMANENT < COPY_EXT && COPY_TYPE < SELECT_ALL);
+    assert!(DELETE_PERMANENT < COPY_EXT && COPY_KIND < SELECT_ALL);
     assert!(PREV_FILTER < FILTER_FIRST);
     assert!(ZOOM_RESET < SORT_NAME);
     assert!(RESET_COLUMNS < VIEW_EXTRA_LARGE);

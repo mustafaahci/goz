@@ -339,7 +339,7 @@ mod tests {
         cols.truncate(1);
         assert_eq!(cols.ids(), [COL_NAME]);
         assert!(!cols.has_created());
-        for id in 1..10 {
+        for id in 1..LIST_COLS + 1 {
             cols.push(id);
         }
         assert_eq!(cols.ids().len(), LIST_COLS, "never more than there are");

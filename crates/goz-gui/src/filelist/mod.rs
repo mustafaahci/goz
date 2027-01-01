@@ -756,7 +756,8 @@ pub(crate) fn path_key(path: &[u8]) -> Vec<u8> {
 /// descending sort is that order reversed. Date Created sorts as Date
 /// Modified does, by the other date. W9: a folder's size (a list made with
 /// folder sizes) sorts as gozd sorts folder sizes; Extension as gozd's
-/// (folders, then files without one, then by extension); Attributes by
+/// (folders, then files without one, then by extension); Type and Kind by
+/// what their columns show (`filetype::labels`); Attributes by
 /// the list's own; Date Accessed and Date Recently Changed, which no list
 /// holds, leave the name order.
 fn sort_rows(chunks: &[Arc<Chunk>], ranks: Option<&Ranks>, order: &mut [u32], sort: Order) {
@@ -782,10 +783,27 @@ fn sort_rows(chunks: &[Arc<Chunk>], ranks: Option<&Ranks>, order: &mut [u32], so
             SortKey::Name
             | SortKey::Path
             | SortKey::Extension
+            | SortKey::Type
+            | SortKey::Kind
             | SortKey::DateAccessed
             | SortKey::DateRecentlyChanged => 0,
         }
     };
+    if let Order::Gozd(spec) = sort
+        && let Some(labels) = crate::filetype::labels(spec)
+    {
+        let labels = goz_core::query::LabelOrder::new(&labels);
+        order.sort_by_cached_key(|&g| {
+            let (chunk, i) = at(g);
+            let mut name = Vec::new();
+            folded_name(chunk.path(i), &mut name);
+            (labels.key(&name, chunk.dir[i]), name, g)
+        });
+        if dir == SortDir::Desc {
+            order.reverse();
+        }
+        return;
+    }
     if key == SortKey::Extension {
         // The group (folder, no extension, one), the folded extension in
         // full, then the folded name.
@@ -1075,6 +1093,26 @@ mod tests {
         let mut l = Arc::try_unwrap(list).ok().expect("one owner");
         l.ranks = OnceLock::new();
         Arc::new(l)
+    }
+
+    #[test]
+    fn sorts_by_kind_with_files_of_none_last_either_way() {
+        let rows = [
+            r"C:\b.dll",
+            r"C:\z.png",
+            r"C:\a.txt",
+            r"C:\m.jpg",
+            r"C:\noext",
+        ]
+        .map(|p| (p, Some(1), Some(1), false));
+        let list = FileList::from_rows(&rows);
+        for (dir, want) in [
+            (SortDir::Asc, ["a.txt", "m.jpg", "z.png", "b.dll", "noext"]),
+            (SortDir::Desc, ["z.png", "m.jpg", "a.txt", "noext", "b.dll"]),
+        ] {
+            let got = names(&list, "", SortKey::Kind, dir);
+            assert_eq!(got, want.map(|n| format!(r"C:\{n}")), "{dir:?}");
+        }
     }
 
     #[test]

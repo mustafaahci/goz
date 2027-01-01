@@ -42,6 +42,8 @@ pub const ACCELERATORS: &[(u8, u16, u16)] = &[
     (CTRL, key(b'1'), menu::SORT_NAME),
     (CTRL, key(b'2'), menu::SORT_PATH),
     (CTRL, key(b'3'), menu::SORT_SIZE),
+    (CTRL, key(b'4'), menu::SORT_EXT),
+    (CTRL, key(b'5'), menu::SORT_TYPE),
     (CTRL, key(b'6'), menu::SORT_DATE),
     // Everything 1.5's views.
     (CTRL | SHIFT, key(b'1'), menu::VIEW_EXTRA_LARGE),

@@ -61,6 +61,8 @@ pub fn sort_feature(key: SortKey) -> Option<&'static str> {
     Some(match key {
         SortKey::Name | SortKey::Path | SortKey::Size | SortKey::DateModified => return None,
         SortKey::Extension => feature::SORT_EXTENSION,
+        SortKey::Type => feature::SORT_TYPE,
+        SortKey::Kind => feature::SORT_KIND,
         SortKey::DateCreated => feature::SORT_DATE_CREATED,
         SortKey::DateAccessed => feature::SORT_DATE_ACCESSED,
         SortKey::Attributes => feature::SORT_ATTRIBUTES,
@@ -111,10 +113,11 @@ pub(super) struct Ask {
 /// that lists none of them gets exactly v0.6.0's request.
 pub(super) fn query_request(query: String, ask: &Ask, features: &[String]) -> Request {
     let want = wire_want(ask.want, ask.details, features);
+    let sort = wire_sort(ask.sort, features);
     Request::Query(QueryRequest {
         query,
         scope: None,
-        sort: wire_sort(ask.sort, features),
+        sort,
         offset: ask.offset,
         limit: ask.limit,
         want_size: ask.details,
@@ -127,6 +130,7 @@ pub(super) fn query_request(query: String, ask: &Ask, features: &[String]) -> Re
         want_rtime: want.rtime,
         // gozd has none to search unless its options say so.
         include_offline: lists(features, feature::OFFLINE_VOLUMES),
+        labels: crate::filetype::labels(sort),
     })
 }
 
@@ -427,6 +431,8 @@ mod tests {
             SortKey::DateAccessed,
             SortKey::Attributes,
             SortKey::DateRecentlyChanged,
+            SortKey::Type,
+            SortKey::Kind,
         ] {
             let sort = SortSpec {
                 key,
@@ -460,6 +466,8 @@ mod tests {
             (SortKey::DateAccessed, "sort:date_accessed"),
             (SortKey::Attributes, "sort:attributes"),
             (SortKey::DateRecentlyChanged, "sort:date_recently_changed"),
+            (SortKey::Type, "sort:type"),
+            (SortKey::Kind, "sort:kind"),
         ];
         for (key, name) in pairs {
             assert_eq!(sort_feature(key), Some(name));

@@ -3029,6 +3029,8 @@ impl App {
             SortKey::Size => COL_SIZE,
             SortKey::DateModified => COL_DATE,
             SortKey::Extension => crate::columns::COL_EXT,
+            SortKey::Type => crate::columns::COL_TYPE,
+            SortKey::Kind => crate::columns::COL_KIND,
             SortKey::DateCreated => crate::columns::COL_CREATED,
             SortKey::DateAccessed => crate::columns::COL_ACCESSED,
             SortKey::Attributes => crate::columns::COL_ATTRIB,

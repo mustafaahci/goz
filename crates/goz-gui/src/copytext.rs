@@ -3,7 +3,7 @@
 
 use crate::client::Row;
 use crate::columns::Layout;
-use crate::columns::{COL_ACCESSED, COL_ATTRIB, COL_CREATED, COL_RECENT};
+use crate::columns::{COL_ACCESSED, COL_ATTRIB, COL_CREATED, COL_KIND, COL_RECENT};
 use crate::window::{COL_EXT, COL_NAME, COL_PATH, COL_SIZE, COL_TYPE};
 use crate::{filetype, format};
 
@@ -21,6 +21,8 @@ pub enum Field {
     Extension,
     /// The shell's name for the kind of file.
     Type,
+    /// What the file is: a picture, a document.
+    Kind,
     DateModified,
     /// A file list's date created (wave 5); wave 9: any row's, its
     /// source's or the disk's.
@@ -44,6 +46,7 @@ impl Field {
             COL_SIZE => Field::Size,
             COL_EXT => Field::Extension,
             COL_TYPE => Field::Type,
+            COL_KIND => Field::Kind,
             COL_CREATED => Field::DateCreated,
             COL_ACCESSED => Field::DateAccessed,
             COL_ATTRIB => Field::Attributes,
@@ -72,6 +75,11 @@ pub fn push(row: &Row, field: Field, out: &mut Vec<u16>) {
         }
         Field::Extension => out.extend_from_slice(filetype::of_row(row)),
         Field::Type => out.extend_from_slice(&filetype::name(row)),
+        Field::Kind => {
+            if let Some(kind) = filetype::kind(row) {
+                out.extend(kind.display_title().encode_utf16());
+            }
+        }
         Field::DateModified => {
             if let Some(ft) = row.mtime {
                 format::date(ft, out);
@@ -168,6 +176,7 @@ mod tests {
         // Folders show no size, as in the list.
         // W9: a folder's size too, when it has one (folder sizes).
         assert_eq!(text(&lines(&rows, Field::Size)), "352 KB\r\n4 KB");
+        assert_eq!(text(&lines(&rows, Field::Kind)), "Executable\r\nFolder");
         // Nor an extension.
         assert_eq!(text(&lines(&rows, Field::Extension)), "exe\r\n");
         assert_eq!(text(&lines(&rows, Field::DateModified)), "\r\n");

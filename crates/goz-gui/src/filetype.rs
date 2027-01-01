@@ -7,10 +7,23 @@
 //! The window's paints never ask the shell themselves: they take the names
 //! known and have the others looked up on a thread (`typeinfo`), whose
 //! answers are kept here ([`learn`]).
+//!
+//! Kind is goz-gui's own column: which of the built-in filters (Audio,
+//! Document, Image...) finds the file, so a sort by it puts all pictures
+//! together whatever their types.
+//!
+//! gozd sorts by both, but knows neither: it runs as another user, and the
+//! names are in this one's language. So it is given the text of every
+//! extension ([`labels`]). Windows names an extension nobody registered by
+//! one rule ("XYZ File"), so only the registered ones are listed.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{LazyLock, OnceLock};
+
+use goz_core::proto::Labels;
+use goz_core::types::{SortDir, SortKey, SortSpec};
 
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::UI::Shell::{
@@ -18,8 +31,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 
 use crate::client::Row;
+use crate::filter::Filter;
 use crate::highlight::fold;
 use crate::win;
+use crate::win::com::Apartment;
+use crate::win::reg::{self, Hive};
 
 /// The text after the name's last dot: empty for a folder, and for a name
 /// with no dot or ending in one.
@@ -119,9 +135,167 @@ pub fn look_up(ext: Option<&[u16]>, icon: bool) -> (Option<i32>, Vec<u16>) {
     (icon.then_some(info.iIcon), info.szTypeName[..len].to_vec())
 }
 
+/// The kinds by extension: the built-in filters' lists.
+static KINDS: LazyLock<HashMap<&str, Filter>> = LazyLock::new(|| {
+    Filter::ALL
+        .into_iter()
+        .filter_map(|f| Some((f, f.extensions()?)))
+        .flat_map(|(f, exts)| exts.split(';').map(move |e| (e, f)))
+        .collect()
+});
+
+/// What a row is, as the built-in filter that finds it; `None` for a file
+/// none of them does.
+pub fn kind(row: &Row) -> Option<Filter> {
+    match key(row) {
+        None => Some(Filter::Folder),
+        Some(ext) => KINDS.get(&*String::from_utf16_lossy(&ext)).copied(),
+    }
+}
+
+/// What gozd orders a sort by type or kind by; `None` for any other sort.
+/// The first one by type asks the shell for every registered type, about
+/// half a second, on the calling thread: not the window's.
+pub fn labels(sort: SortSpec) -> Option<Labels> {
+    static TYPES: OnceLock<Labels> = OnceLock::new();
+    match sort.key {
+        SortKey::Type => Some(TYPES.get_or_init(type_labels).clone()),
+        SortKey::Kind => Some(kind_labels(sort.dir)),
+        _ => None,
+    }
+}
+
+/// The kinds in the order of their names as shown; the files of no kind
+/// last, whichever way the sort runs, as unknown sizes and dates are.
+fn kind_labels(dir: SortDir) -> Labels {
+    let mut kinds: Vec<Filter> = Filter::ALL
+        .into_iter()
+        .filter(|f| f.extensions().is_some())
+        .collect();
+    kinds.sort_by_key(|f| f.display_title().to_lowercase());
+    let place = |f: &Filter| kinds.iter().position(|k| k == f).map_or(0, |i| i + 1);
+    Labels {
+        by_extension: KINDS
+            .iter()
+            .map(|(&ext, f)| (ext.to_owned(), place(f).to_string()))
+            .collect(),
+        other: None,
+        plain: match dir {
+            SortDir::Asc => "9",
+            SortDir::Desc => "0",
+        }
+        .to_owned(),
+    }
+}
+
+/// The types as the shell names them, those its rule gives left out.
+fn type_labels() -> Labels {
+    /// An extension nobody registers, to see the rule by.
+    const PROBE: &str = "gozprobe";
+    let _com = Apartment::sta();
+    let name = |ext: &str| {
+        let ext: Vec<u16> = ext.encode_utf16().collect();
+        String::from_utf16_lossy(&look_up(Some(&ext), false).1)
+    };
+    let probe = name(PROBE);
+    let other = probe
+        .to_lowercase()
+        .find(PROBE)
+        .and_then(|at| Some((probe.get(..at)?, probe.get(at + PROBE.len()..)?)))
+        .map(|(before, after)| (before.to_owned(), after.to_owned()));
+    let ruled = |ext: &str| match &other {
+        Some((before, after)) => format!("{before}{}{after}", ext.to_uppercase()),
+        None => String::new(),
+    };
+    const CHOSEN: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts";
+    let mut exts: Vec<String> = reg::subkeys(Hive::ClassesRoot, "")
+        .into_iter()
+        .chain(reg::subkeys(Hive::CurrentUser, CHOSEN))
+        .filter_map(|key| {
+            let key = String::from_utf16_lossy(&key);
+            Some(key.strip_prefix('.')?.to_lowercase())
+        })
+        .collect();
+    exts.sort_unstable();
+    exts.dedup();
+    Labels {
+        by_extension: exts
+            .into_iter()
+            .map(|ext| (name(&ext), ext))
+            .filter(|(name, ext)| *name != ruled(ext))
+            .map(|(name, ext)| (ext, name))
+            .collect(),
+        plain: name(""),
+        other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goz_core::query::LabelOrder;
+
+    /// What a label sort says of `row`'s place is what its column shows.
+    #[test]
+    fn labels_are_what_the_type_column_shows() {
+        let order = LabelOrder::new(&labels(SortSpec::default_for(SortKey::Type)).expect("types"));
+        for file in [
+            "a.txt",
+            "a.EXE",
+            "a.jpg",
+            "a.lnk",
+            "a.goz-none",
+            "a.b c",
+            "noext",
+            "a.zip",
+            "a.html",
+            "a.abcdefghijk",
+            ".gitignore",
+            "a.dll",
+            "a.ini",
+        ] {
+            let shown = String::from_utf16_lossy(&name(&row(&format!(r"C:\{file}"), false)));
+            let key = order.key(&goz_core::fold::fold(file.as_bytes()), false);
+            assert_eq!(key, Some(goz_core::fold::fold(shown.as_bytes())), "{file}");
+        }
+    }
+
+    #[test]
+    fn kinds_are_the_built_in_filters() {
+        let of = |path: &str| kind(&row(path, false));
+        assert_eq!(of(r"C:\a.JPG"), Some(Filter::Image));
+        assert_eq!(of(r"C:\a.png"), Some(Filter::Image));
+        assert_eq!(of(r"C:\a.docx"), Some(Filter::Document));
+        assert_eq!(of(r"C:\a.mp3"), Some(Filter::Audio));
+        assert_eq!(of(r"C:\a.dll"), None);
+        assert_eq!(of(r"C:\noext"), None);
+        assert_eq!(kind(&row(r"C:\a.jpg", true)), Some(Filter::Folder));
+        // Each extension is of one kind.
+        let listed = Filter::ALL.iter().filter_map(|f| f.extensions());
+        assert_eq!(
+            listed.map(|e| e.split(';').count()).sum::<usize>(),
+            KINDS.len()
+        );
+    }
+
+    #[test]
+    fn files_of_no_kind_come_last_either_way() {
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            let sort = SortSpec {
+                key: SortKey::Kind,
+                dir,
+            };
+            let order = LabelOrder::new(&labels(sort).expect("kinds"));
+            let cmp = |a: &str, b: &str| {
+                let c = order.cmp((a.as_bytes(), false), (b.as_bytes(), false));
+                if dir == SortDir::Desc { c.reverse() } else { c }
+            };
+            assert!(cmp("a.dll", "a.jpg").is_gt());
+            assert!(cmp("noext", "a.mp4").is_gt());
+            assert!(cmp("a.png", "b.jpg").is_eq());
+            assert_eq!(cmp("a.mp3", "a.jpg").is_lt(), dir == SortDir::Asc);
+        }
+    }
 
     fn ext(name: &str, is_dir: bool) -> String {
         let name: Vec<u16> = name.encode_utf16().collect();

@@ -74,6 +74,8 @@ pub(super) fn is_timer(id: usize) -> bool {
 pub(super) fn sort_feature(id: usize) -> Option<&'static str> {
     Some(match id {
         columns::COL_EXT => "sort:extension",
+        columns::COL_TYPE => "sort:type",
+        columns::COL_KIND => "sort:kind",
         COL_CREATED => "sort:date_created",
         COL_ACCESSED => "sort:date_accessed",
         COL_ATTRIB => "sort:attributes",

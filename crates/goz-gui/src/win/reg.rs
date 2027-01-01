@@ -5,7 +5,8 @@ use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE,
     REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
-    RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    RegSetValueExW,
 };
 
 use crate::win::{wz, wz_units};
@@ -154,6 +155,44 @@ pub fn key_exists(hive: Hive, key: &[u16]) -> bool {
         RegCloseKey(h);
     }
     true
+}
+
+/// The names of the keys in `key` (empty: the whole hive) under `hive`;
+/// none if it cannot be read.
+pub fn subkeys(hive: Hive, key: &str) -> Vec<Vec<u16>> {
+    let key = wz(key);
+    let mut h: HKEY = core::ptr::null_mut();
+    // SAFETY: a NUL-terminated name and an out-handle, closed below.
+    if unsafe { RegOpenKeyExW(hive.key(), key.as_ptr(), 0, KEY_READ, &mut h) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    // A key's name has at most 255 characters.
+    let mut name = [0u16; 256];
+    for i in 0.. {
+        let mut len = name.len() as u32;
+        // SAFETY: the key just opened, and a buffer whose length is passed;
+        // the class and the time written are not asked for.
+        let rc = unsafe {
+            RegEnumKeyExW(
+                h,
+                i,
+                name.as_mut_ptr(),
+                &mut len,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            break;
+        }
+        names.push(name[..len as usize].to_vec());
+    }
+    // SAFETY: the key opened above, closed once.
+    unsafe { RegCloseKey(h) };
+    names
 }
 
 /// Deletes value `value` of `key` under `hive`; false if it could not

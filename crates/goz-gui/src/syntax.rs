@@ -101,10 +101,11 @@ const IN_GOZ_GUI: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "Ctrl+1, 2, 3, 6",
+        "Ctrl+1 to 6",
         &[
-            "Sort by name, path, size or date modified;",
-            "the same key again reverses the order",
+            "Sort by name, path, size, extension, type",
+            "or date modified; the same key again",
+            "reverses the order",
         ],
     ),
     (
@@ -412,8 +413,8 @@ const ZH_IN_GOZ_GUI: &[(&str, &str)] = &[
         "仅显示具有该筛选器扩展名的文件，如同 ext:；“文件夹”仅保留文件夹。筛选器和搜索文本必须同时匹配",
     ),
     (
-        "Ctrl+1, 2, 3, 6",
-        "按名称、路径、大小或修改日期排序；再次按同一键会反转顺序",
+        "Ctrl+1 to 6",
+        "按名称、路径、大小、扩展名、类型或修改日期排序；再次按同一键会反转顺序",
     ),
     (
         "filelist:a.txt;b.txt",

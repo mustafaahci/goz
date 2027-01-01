@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::client::{self, Failure, Row, Search, Stop, Streamed};
-use crate::columns::{COL_DATE, COL_EXT, COL_NAME, COL_PATH, COL_SIZE, COL_TYPE, TITLES};
+use crate::columns::{COL_DATE, COL_EXT, COL_KIND, COL_NAME, COL_PATH, COL_SIZE, COL_TYPE, TITLES};
 use crate::copytext::{self, Field};
 use crate::filedlg::Kind;
 use crate::store::file;
@@ -134,7 +134,9 @@ fn push_quoted(text: &str, out: &mut String) {
 
 /// The columns a CSV export writes: those shown, in their order on screen.
 pub fn csv_columns(order: &[usize]) -> Vec<usize> {
-    let known = [COL_NAME, COL_PATH, COL_SIZE, COL_EXT, COL_TYPE, COL_DATE];
+    let known = [
+        COL_NAME, COL_PATH, COL_SIZE, COL_EXT, COL_TYPE, COL_KIND, COL_DATE,
+    ];
     order
         .iter()
         .copied()

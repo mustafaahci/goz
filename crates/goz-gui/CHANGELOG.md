@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Sort by Type: click the Type column's header, press Ctrl+5, or use View → Sort By. Files are ordered by the names Windows gives them, in your language.
+- A Kind column: Audio, Compressed, Document, Executable, Folder, Image or Video. Sorting by it puts all pictures together, whatever their extensions. Right-click the header to show it.
+- View → Sort By also has Extension (Ctrl+4), and a bookmark and Home can sort by Extension, Type or Kind.
+
 ### Fixed
 
 - In a long list, a selected file lost its selection and its preview again and again while files changed elsewhere on the disk, and the list slid by a row for every file added above. Both now stay in place.
