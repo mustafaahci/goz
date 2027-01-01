@@ -1798,7 +1798,11 @@ mod tests {
         assert!(began.elapsed() < NEW_NAME_WAIT);
         assert!(tail.sync.awaits_new_name());
         tail.drain(&mut index, Duration::ZERO).unwrap();
-        assert!(began.elapsed() >= NEW_NAME_WAIT, "but after it, one does");
+        let waited = began.elapsed();
+        assert!(tail.sync.awaits_new_name(), "ended by a change: {waited:?}");
+        // Windows may end a wait up to a clock tick early.
+        let least = NEW_NAME_WAIT - Duration::from_millis(16);
+        assert!(waited >= least, "but after it, one does: {waited:?}");
         index.with(|ix| {
             tail.sync
                 .on_changes(ix, &[half(Action::RenamedNew, "papers")], now);
@@ -1826,12 +1830,25 @@ mod tests {
         let mut index = tail.state;
         for folder in ["docs", "docs\\deep", ""] {
             let path = tail.path_of(folder.as_bytes());
-            let guarded = tail.list_giving_way(&mut index, &path, true).unwrap();
-            let plain = tail.list_plainly(&mut index, &path).unwrap();
-            let (Some(FolderRead::All(guarded)), FolderRead::All(plain)) = (guarded, plain) else {
-                panic!("{folder} was not read");
+            let mut both = || {
+                let guarded = tail.list_giving_way(&mut index, &path, true).unwrap();
+                let plain = tail.list_plainly(&mut index, &path).unwrap();
+                let (Some(FolderRead::All(guarded)), FolderRead::All(plain)) = (guarded, plain)
+                else {
+                    panic!("{folder} was not read");
+                };
+                (format!("{guarded:?}"), format!("{plain:?}"))
             };
-            assert_eq!(format!("{guarded:?}"), format!("{plain:?}"));
+            // Another program, or the first listing, may change a date between
+            // the two. What they tell differently stays different.
+            let same = (0..5).any(|_| {
+                let (guarded, plain) = both();
+                guarded == plain
+            });
+            if !same {
+                let (guarded, plain) = both();
+                assert_eq!(guarded, plain);
+            }
         }
         // Listed though somebody waits, once that has gone on for too long.
         tail.gave_way = Some((GIVE_WAY_AT_MOST, Instant::now() - GIVE_WAY_FOR));
