@@ -121,7 +121,7 @@ These filesystems keep no change journal, so goz reads every folder once and the
 | `auto_include_removable_fat_volumes` | off | Indexes the removable ones too: USB sticks and memory cards |
 | `save_fat_index` | on | Saves the index of each such volume: after every read of all folders, hourly if it changed, and when the disk is removed. Off, the saved files are deleted |
 | `search_offline_fat_volumes` | off | Keeps the volumes that are not attached searchable, from their saved index (see below). Each one costs the memory it takes when attached |
-| `fat_low_priority` | on | Reads all folders at low disk priority, so that other programs come first. Folders that changed are read at normal priority. It depends on the disk's driver: see [Limits](#limits-of-exfat-and-fat32) |
+| `fat_low_priority` | on | Checks all folders at low disk priority, so that other programs come first. The first read of a volume, a rescan you ask for and folders that changed are read at normal priority. It depends on the disk's driver: see [Limits](#limits-of-exfat-and-fat32) |
 | `fat_rescan_hours` | 0 | Reads every folder again this many hours after the last time; 0 never does. goz notices when Windows loses changes and then reads the folders again by itself, so this is only for disks that something else writes to past Windows |
 
 ### One volume at a time
