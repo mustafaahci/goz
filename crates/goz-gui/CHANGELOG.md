@@ -8,7 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Options → Indexes → "Index exFAT and FAT32 volumes", off by default: gozd then indexes fixed exFAT and FAT32 disks too.
+- exFAT and FAT32 volumes, off by default: gozd reads every folder once, then follows changes as they happen, and saves the index so that a restart or a disk plugged in again answers at once. Options → Indexes → FAT Volumes, or `goz --config` and `goz --volumes`, choose which volumes (fixed, removable, single ones, or only some folders of one), rescan, pause or forget one, and set a rescan interval and low disk priority.
+- Optional: files on exFAT and FAT32 disks that are not attached are found from the saved index, greyed and marked with the disk's name. The command line finds them with `--offline`.
 
 ## [0.9.0] - 2026-12-25
 

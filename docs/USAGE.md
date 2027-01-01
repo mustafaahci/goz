@@ -7,6 +7,7 @@ The full reference for the `goz` command line, the search syntax, gozd's index o
 - [Command line](#command-line)
 - [Running the service](#running-the-service)
 - [Index options](#index-options)
+- [exFAT and FAT32](#exfat-and-fat32)
 - [Search syntax](#search-syntax)
 - [Content search](#content-search)
 - [Limits and diagnostics](#limits-and-diagnostics)
@@ -49,6 +50,10 @@ goz attrib:rs dc:thisyear
 # gozd's index options (Everything's Options > Indexes)
 goz --config get
 goz --config set index_date_created=1 index_attributes=1   # elevated prompt
+
+# exFAT and FAT32 volumes
+goz --volumes list
+goz --offline holiday      # search the ones that are not attached too
 ```
 
 `goz` reads its command line as `es.exe` does and accepts the search, sort and output switches of `es.exe`, with `-` or `/`: `-path`, `-parent`, `-parent-path`, `-n`, `-o`, `-i`, `-p`, `-r`, `-ww`, `-a`, `-prefix`, `-suffix`, `-ignore-punctuation`, `-ignore-white-space`, `/ad`, `/a-d`, the attribute filters `/a<attributes>` (`/ah`, `/a-h`, `/ar-hs`: each letter of `R H S D A V X N T L C O I E U P M` an attribute the entry has, each after a `-` one it lacks), `/s`, `/on`, `/o-s`, `/oe`, the `-sort` family (with `-sort-extension`, `-sort-date-created`, `-sort-date-accessed`, `-sort-attributes`, `-sort-date-recently-changed`), `-size`, `-dm`, `-dc`, `-da`, `-attributes`, `-rc`, `-csv`, `-tsv`, `-efu`, `-txt`, `-m3u`, `-m3u8`, `-json`, each with its `-export-*` form, and more; `goz --help` lists them all. It matches `es.exe`'s exit codes. A switch `es.exe` has and goz lacks, such as `-date-run` or `-highlight`, exits `6`, the same as an unknown one, instead of searching for its text. A size sort orders folders by their total size (see [Folder sizes](#folder-sizes)). A sort lists the entries without its value last, whichever way it runs: files whose size or date is not read yet, folders by size while folder sizes are off, and every entry whose date recently changed gozd has not seen (Everything lists those first in an ascending sort). Everything also lists folders before files in every sort; goz orders them together. The `goz` command's es-shaped output leaves a folder's size cell empty, as before. An extension sort (`-sort-extension`, `-sort ext`, `/oe`, `/o-e`) is Everything's: folders first, by name, then the files with no extension, then the files by extension and by name within one (`.hidden` has the extension `hidden`, `a.tar.gz` has `gz`); descending is the exact reverse, folders last. Everything keeps a precomputed order for it only with `fast_extension_sort`, which is off by default; goz needs none, since it orders the matches it found by a key it reads from each name.
@@ -71,7 +76,7 @@ goz's installer (`goz-vX.Y.Z-x64.msi`) sets up the service, and removes it when 
 
 When the service is not running, `goz` says what state the `goz` service is in (not installed, stopped, disabled or still starting) and prints the commands that fix it.
 
-gozd keeps each index current from the volume's USN change journal, including hard-link renames that Everything 1.4 misses. It sizes the journal to the volume (a 2 TB disk gets about four days of changes, not the 32 MB Windows default that Everything leaves you to raise by hand). A journal reader that wedges on a failing disk or stops is cancelled or restarted automatically, and a fixed disk attached later starts indexing within half a minute. An indexed external disk can be safely removed while gozd runs: gozd lets go of it when Windows asks, and indexes it again if the removal does not happen.
+gozd keeps each index current from the volume's USN change journal, including hard-link renames that Everything 1.4 misses. It sizes the journal to the volume (a 2 TB disk gets about four days of changes, not the 32 MB Windows default that Everything leaves you to raise by hand). A journal reader that wedges on a failing disk or stops is cancelled or restarted automatically, and a fixed disk attached later starts indexing within seconds. An indexed external disk can be safely removed while gozd runs: gozd lets go of it when Windows asks, and indexes it again if the removal does not happen.
 
 ## Index options
 
@@ -84,7 +89,7 @@ gozd has Everything 1.5's Options > Indexes switches, under Everything's names a
 | `index_date_accessed` | off | Keeps each entry's date accessed in the index |
 | `index_attributes` | off | Keeps each entry's attributes in the index |
 | `index_recent_changes` | off | Keeps the date recently changed: when gozd saw a create, write, move or rename of the entry in the journal |
-| `index_fat_volumes` | off | Indexes fixed exFAT and FAT32 volumes too (see [exFAT and FAT32](#exfat-and-fat32)); goz's own switch |
+| `index_fat_volumes` and five others | see there | goz's own, for [exFAT and FAT32](#exfat-and-fat32) volumes |
 | `fast_size_sort`, `fast_date_modified_sort` | on | Accepted, kept and reported (see below) |
 | `fast_date_created_sort`, `fast_date_accessed_sort`, `fast_attributes_sort`, `fast_extension_sort` | off | Accepted, kept and reported (see below) |
 
@@ -98,20 +103,58 @@ The `fast_*_sort` switches ask Everything to keep a sorted order of a column. go
 
 ## exFAT and FAT32
 
-gozd indexes fixed exFAT and FAT32 volumes when `index_fat_volumes` is on. Switch it on from an elevated prompt, or in goz-gui under Options > Indexes:
+gozd indexes fixed exFAT and FAT32 volumes when `index_fat_volumes` is on. Switch it on from an elevated prompt, or in goz-gui under Options > Indexes > FAT Volumes:
 
 ```
 goz --config set index_fat_volumes=1
 ```
 
-It takes effect at once, without a restart, and `goz --status` shows each volume's filesystem and how long it took to read. Searching, sorting, folder sizes and the optional columns work as on NTFS. What differs:
+It takes effect at once, without a restart, and `goz --status` shows each volume's filesystem, how far a read of its folders has come and how long the last one took. Searching, sorting, folder sizes and the optional columns work as on NTFS.
 
-- **Every start reads every folder.** These filesystems keep no change journal, so gozd cannot catch up on what happened while it was not running. On an SSD this takes seconds at most; on a hard disk it can take minutes with many folders, and results are flagged incomplete until it is done.
+These filesystems keep no change journal, so goz reads every folder once and then follows Windows' change notifications. The index is saved, so this first read happens once per disk: after a restart, or when a disk is attached again, the saved index answers at once, flagged incomplete, while goz reads the folders again to find what changed meanwhile.
+
+### Options
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `index_fat_volumes` | off | Indexes every fixed exFAT and FAT32 volume |
+| `auto_include_removable_fat_volumes` | off | Indexes the removable ones too: USB sticks and memory cards |
+| `save_fat_index` | on | Saves the index of each such volume: after every read of all folders, hourly if it changed, and when the disk is removed. Off, the saved files are deleted |
+| `search_offline_fat_volumes` | off | Keeps the volumes that are not attached searchable, from their saved index (see below). Each one costs the memory it takes when attached |
+| `fat_low_priority` | on | Reads all folders at low disk priority, so that other programs come first. Folders that changed are read at normal priority. It depends on the disk's driver: see [Limits](#limits-of-exfat-and-fat32) |
+| `fat_rescan_hours` | 0 | Reads every folder again this many hours after the last time; 0 never does. goz notices when Windows loses changes and then reads the folders again by itself, so this is only for disks that something else writes to past Windows |
+
+### One volume at a time
+
+`goz --volumes list` lists the exFAT and FAT32 volumes goz knows. Changing one needs an elevated prompt. A volume is named by its letter or folder, or by the label or serial number the list shows, which also works when it is not attached:
+
+```
+goz --volumes include X:                     # index this one, whatever the options above say
+goz --volumes exclude X:                     # never this one; its saved index is deleted
+goz --volumes auto X:                        # as the options say
+goz --volumes only X: "DCIM" "Work\2026"     # only these folders and what is in them
+goz --volumes rescan X:                      # read every folder again
+goz --volumes pause X:                       # stop that read for now; changes are still followed
+goz --volumes resume X:
+goz --volumes forget X:                      # delete the saved index
+```
+
+`include X:` also takes an `only` back. goz knows a volume by its identity, not by its letter, so a choice holds when the letter changes and does not apply to another disk that gets the letter.
+
+### Disks that are not attached
+
+With `search_offline_fat_volumes` on, goz-gui finds the files of such a disk too, greyed and with the disk's name in front of the path. The command line does with `--offline`. Nothing opens, moves or reads such a file, since another disk may have the letter now, and every answer is flagged incomplete. `goz --volumes forget` removes a disk you no longer have.
+
+### Limits of exFAT and FAT32
+
+- **The first read takes time on a hard disk.** Each folder costs the disk a movement. 15,000 folders with 90,000 files on a USB hard disk took 11 s in one test and 102 s in another. On an SSD, 205,000 entries took about 2 s and a million about 8 s, where Everything 1.5 took 1.6 s for the 205,000. Later reads, after a start, do not keep you waiting: the saved index answers meanwhile.
 - **Changes show up a little later**, usually within half a second, and within a few seconds while a folder keeps changing.
 - **Very many changes at once** can be more than Windows keeps. gozd notices, reads every folder again and flags results incomplete until it is done; `goz --status` counts how often that happened.
 - **The date accessed is only as new as the last listing** of its folder. Windows could report a file that was only opened, but reading a folder counts as access too, so gozd would follow its own tracks.
 - **Renaming a folder while goz reads below it** waits a moment for goz to let go. In rare cases Windows refuses it ("Access is denied"), most likely while a volume is read for the first time; trying again works.
-- **Only fixed disks.** USB sticks and other drives Windows calls removable are not indexed, and neither is ReFS. A FAT32 volume without a drive letter or folder, such as the EFI system partition, is skipped.
+- **Low priority** is a request that the disk's driver and filesystem may ignore. On an NTFS disk it let a copy run at nearly full speed next to goz; on an exFAT virtual disk we measured no gain, and goz slowed a copy on the same disk to less than half while it read all folders. Use `pause` when that is in the way.
+- **Not indexed:** ReFS, removable NTFS disks, and a FAT32 volume without a drive letter or folder, such as the EFI system partition.
+- **Uninstalling goz leaves the saved indexes behind**, in `%SystemRoot%\Logs\goz\index`, which only administrators can read. Switch `save_fat_index` off first, or delete the folder.
 
 ## Search syntax
 

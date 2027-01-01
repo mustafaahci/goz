@@ -12,7 +12,7 @@ goz is five crates:
 
 ## Index coherence
 
-goz indexes fixed NTFS volumes and, with `index_fat_volumes` on, fixed exFAT and FAT32 volumes ([below](#exfat-and-fat32)); removable drives and ReFS are out of scope and are not tracked. The set of indexed volumes follows the machine: every 30 seconds the daemon lists the volumes, starts indexing each such volume it does not index yet (an external disk attached, a disk that was not ready at boot, a BitLocker volume unlocked later), and drops each volume that is no longer listed.
+goz indexes fixed NTFS volumes and the exFAT and FAT32 volumes the user chose, removable ones included ([below](#exfat-and-fat32)); removable NTFS volumes and ReFS are out of scope and are not tracked. The set of indexed volumes follows the machine: when Windows says that a volume was attached, and every 30 seconds, the daemon lists the volumes, starts indexing each such volume it does not index yet (an external disk attached, a disk that was not ready at boot, a BitLocker volume unlocked later), and drops each volume that is no longer listed.
 
 The daemon answers queries from the moment it starts. A volume is `bootstrapping` until its first build is published and, like `rescanning`, flags results incomplete; a volume that cannot be opened says why as `failed` and is retried on the same budget as a tail that exits.
 
@@ -36,7 +36,14 @@ These filesystems have no MFT to read, no change journal to follow and no file i
 - **A watch can die without a word.** After a forced dismount (`chkdsk /f`, a format) the volume is mounted again at the next access, but changes there are reported to nobody. Every 5 s goz asks its folder handle whether the volume is still mounted; if not, the volume is `offline` until the supervisor has it read again, within about a minute.
 - **Ids are goz's own.** Entries get made-up ids, which name nothing on the disk, so goz never opens a file by one: what is not indexed is read by path.
 
-There is no journal to replay, so every start of gozd reads every folder again. That is quick on an SSD and slow on a hard disk, where each folder costs a seek, and it is why the option is off by default. A volume that is still being read, or has folders waiting for more than 5 s, flags results incomplete, by the same rule as every other volume.
+- **Low priority never means never.** Windows serves a low priority read when the disk has nothing else to do. So when no folder of a full read was finished for a second, the next one is read at normal priority, and a low priority read that gives no names for two seconds is given up and done at normal priority. Changed folders are always read at normal priority, and while both wait, a folder of the full read still gets its turn.
+
+There is no journal to replay, so what changed while nobody watched can only be found by reading every folder again. Two things make that bearable:
+
+- **The index is saved** (`crates/goz-core/src/index/saved`), one file per volume, after each full read, hourly if it changed, and when the volume goes. A volume found again starts from the file: it answers at once, flagged incomplete, while every folder is read again into it. The folders changed last are checked first. The file is only a starting point and is not trusted: its length, counts, checksum, names and tree are checked while it is read, no field of it decides how much memory is allocated, and a file that fails is deleted and the volume read from the disk. A volume is known by GUID, serial number, size and filesystem together, since a card reader gives every card the same GUID.
+- **Volumes that are not attached** can stay searchable. They are kept apart from the indexed ones, always loaded from the saved file, and never lead to a read of the disk: a search that needs one treats the value as unknown. A client has to ask for them, every row says which volume it is of, and such a page always counts as incomplete.
+
+A volume that is still being read, or has folders waiting for more than 5 s, flags results incomplete, by the same rule as every other volume. With only some folders chosen, changes are paired and named before the choice is applied, so a rename into or out of a chosen folder is an arrival or a removal.
 
 ## Hard links
 
