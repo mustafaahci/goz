@@ -1810,9 +1810,8 @@ fn take_volumes(tokens: &mut impl Tokens, token: &str) -> Result<VolumesCommand,
         "only" => {
             let volume = take_param(tokens, token)?;
             let mut folders = vec![take_param(tokens, token)?];
-            while let Some(folder) = tokens.next_token()? {
-                folders.push(folder);
-            }
+            // Parameters, not search text, which would keep its quotes.
+            folders.extend(std::iter::from_fn(|| tokens.next_param()));
             let change = VolumeChange::Only(folders);
             return Ok(VolumesCommand::Change { volume, change });
         }
@@ -2662,6 +2661,19 @@ mod tests {
             Some(VolumesCommand::Change {
                 volume: "X:".into(),
                 change: VolumeChange::Only(vec!["Photos".into(), r"X:\My docs".into()]),
+            })
+        );
+        let typed = r#"goz --volumes only X: DCIM "My docs" "Work\2026""#;
+        let Ok(Command::Run(typed)) = parse_command_line(typed) else {
+            panic!("refused");
+        };
+        assert_eq!(
+            typed.volumes,
+            Some(VolumesCommand::Change {
+                volume: "X:".into(),
+                change: VolumeChange::Only(
+                    ["DCIM", "My docs", r"Work\2026"].map(Into::into).into()
+                ),
             })
         );
         let offline = plan(&["--offline", "--json", "x"]);
