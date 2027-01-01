@@ -643,15 +643,16 @@ mod win {
         if changes.iter().any(of_volume) {
             require(connection, feature::CHOOSE_VOLUMES, "--volumes")?;
         }
+        let mut printed = ExitCode::SUCCESS;
         for change in changes {
-            match change {
+            printed = match change {
                 GozdChange::Config(change) => config(connection, ConfigCommand::Set(change))?,
                 GozdChange::Volume { volume, change } => {
                     volumes(connection, VolumesCommand::Change { volume, change })?
                 }
             };
         }
-        Ok(ExitCode::SUCCESS)
+        Ok(printed)
     }
 
     /// Resolves a `-path` value against the CWD without touching the filesystem, so
