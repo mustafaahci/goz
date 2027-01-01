@@ -147,7 +147,7 @@ With `search_offline_fat_volumes` on, goz-gui finds the files of such a disk too
 
 ### Limits of exFAT and FAT32
 
-- **The first read takes time on a hard disk.** Each folder costs the disk a movement. 15,000 folders with 90,000 files on a USB hard disk took 11 s in one test and 102 s in another. On an SSD, 205,000 entries took about 2 s and a million about 8 s, where Everything 1.5 took 1.6 s for the 205,000. Later reads, after a start, do not keep you waiting: the saved index answers meanwhile.
+- **The first read takes time on a hard disk.** Each folder costs the disk a movement. 15,000 folders with 90,000 files on a USB hard disk took 11 s in one test and 102 s in another. On an SSD, 205,000 entries took about 2 s and a million about 8 s, where Everything 1.5 took 1.6 s for the 205,000. Later reads do not keep you waiting: after a start, the saved index of a million entries answered in 0.7 s, and the check behind it took 9 s.
 - **Changes show up a little later**, usually within half a second, and within a few seconds while a folder keeps changing.
 - **Very many changes at once** can be more than Windows keeps. gozd notices, reads every folder again and flags results incomplete until it is done; `goz --status` counts how often that happened.
 - **The date accessed is only as new as the last listing** of its folder. Windows could report a file that was only opened, but reading a folder counts as access too, so gozd would follow its own tracks.
