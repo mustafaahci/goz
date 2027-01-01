@@ -23,9 +23,10 @@ use crate::util::{from_wide_nul, to_wide_nul};
 /// `GetDriveType` return value for a fixed disk (winbase.h `DRIVE_FIXED`).
 /// Defined locally so we needn't pull in `Win32_System_WindowsProgramming`.
 const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOVABLE: u32 = 2;
 
 /// One classified volume.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VolumeInfo {
     /// `\\?\Volume{GUID}\` with the trailing backslash, exactly as returned.
     pub guid_path: String,
@@ -33,9 +34,15 @@ pub struct VolumeInfo {
     pub mounts: Vec<String>,
     /// `GetDriveType == DRIVE_FIXED`.
     pub is_fixed: bool,
+    /// `GetDriveType == DRIVE_REMOVABLE`: a stick, or a card reader, which has
+    /// one volume for whatever card is in it, or for none.
+    pub is_removable: bool,
     /// The filesystem's name as Windows gives it (`NTFS`, `exFAT`, `FAT32`);
     /// empty when the volume could not be read, or has none.
     pub filesystem: String,
+    /// The serial number a format gives; 0 when it could not be read.
+    pub serial: u32,
+    pub label: String,
 }
 
 impl VolumeInfo {
@@ -94,26 +101,25 @@ fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
 
     // SAFETY: `guid_ptr` points to the NUL-terminated volume GUID path.
     let drive_type = unsafe { GetDriveTypeW(guid_ptr) };
-    let is_fixed = drive_type == DRIVE_FIXED;
 
-    let mut fs_name = [0u16; 32];
-    // SAFETY: `guid_ptr` is NUL-terminated; the filesystem-name buffer holds
-    // `fs_name.len()` wide chars; the other out params are null (not wanted).
+    let (mut fs_name, mut label, mut serial) = ([0u16; 32], [0u16; 64], 0);
+    // SAFETY: `guid_ptr` is NUL-terminated; both buffers hold as many wide
+    // chars as is said; the other out params are null (not wanted).
     let ok = unsafe {
         GetVolumeInformationW(
             guid_ptr,
-            ptr::null_mut(),
-            0,
-            ptr::null_mut(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            &mut serial,
             ptr::null_mut(),
             ptr::null_mut(),
             fs_name.as_mut_ptr(),
             fs_name.len() as u32,
         )
     };
-    let filesystem = match ok {
-        0 => String::new(),
-        _ => from_wide_nul(&fs_name),
+    let (filesystem, serial, label) = match ok {
+        0 => (String::new(), 0, String::new()),
+        _ => (from_wide_nul(&fs_name), serial, from_wide_nul(&label)),
     };
 
     let mounts = query_mount_points(guid_ptr);
@@ -121,8 +127,11 @@ fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
     VolumeInfo {
         guid_path,
         mounts,
-        is_fixed,
+        is_fixed: drive_type == DRIVE_FIXED,
+        is_removable: drive_type == DRIVE_REMOVABLE,
         filesystem,
+        serial,
+        label,
     }
 }
 
@@ -265,7 +274,13 @@ mod tests {
         let volumes = enumerate_volumes().expect("enumerate_volumes should succeed");
         for v in &volumes {
             assert!(!v.guid_path.is_empty());
+            assert!(!(v.is_fixed && v.is_removable));
         }
+        // The system's own is NTFS, and Windows gives every one a serial.
+        let system = volumes
+            .iter()
+            .find(|v| v.mounts.iter().any(|m| m == "C:\\"));
+        assert!(system.is_none_or(|v| v.is_fixed && v.serial != 0));
     }
 
     #[test]

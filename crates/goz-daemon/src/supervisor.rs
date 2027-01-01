@@ -1426,6 +1426,7 @@ mod tests {
             mounts: Vec::new(),
             is_fixed,
             filesystem: if is_ntfs { "NTFS" } else { "" }.into(),
+            ..Default::default()
         }
     }
 

@@ -70,7 +70,8 @@ pub use error::WinError;
 
 #[cfg(windows)]
 pub use admin::{
-    current_process_is_elevated_admin, pipe_client_is_elevated_admin, write_admin_only,
+    NewFile, current_process_is_elevated_admin, pipe_client_is_elevated_admin, private_folder,
+    write_admin_only,
 };
 #[cfg(windows)]
 pub use cancel_io::{ThreadIoHandle, cancel_synchronous_io, current_thread_io_handle};

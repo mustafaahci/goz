@@ -1,7 +1,8 @@
 //! What gozd's index options need of Windows: whether the client of a pipe
-//! is an elevated administrator (only one may change them), and a file
+//! is an elevated administrator (only one may change them), a file
 //! everyone may read and only administrators and SYSTEM may write (where
-//! gozd keeps them).
+//! gozd keeps them), and files only those two may read (what gozd saves of
+//! an index).
 
 use core::ffi::c_void;
 use core::ptr;
@@ -9,17 +10,27 @@ use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree,
 };
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
+};
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, DuplicateToken, GetTokenInformation, RevertToSelf,
+    CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateToken, EqualSid,
+    GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, RevertToSelf,
     SECURITY_ATTRIBUTES, SecurityIdentification, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
-    TokenElevation, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
+    TOKEN_USER, TokenElevation, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_NORMAL, FlushFileBuffers,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DeleteFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers,
+    GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    OPEN_EXISTING, READ_CONTROL, WriteFile,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::Threading::{
@@ -185,46 +196,93 @@ fn token_in_group(token: HANDLE, group: WELL_KNOWN_SID_TYPE) -> Result<bool, Win
 /// may change: protected, so nothing inherited widens it.
 const ADMIN_WRITE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)";
 
-/// Writes `bytes` to `path` as a file everyone may read and only
-/// administrators and SYSTEM may write: a new file beside it, created with
-/// that DACL and flushed, then moved over `path`, which keeps the DACL. A
-/// reader sees the old file or the new one, never part of one.
-pub fn write_admin_only(path: &Path, bytes: &[u8]) -> Result<(), WinError> {
-    let tmp = path.with_extension("new");
-    let wide_tmp = to_wide_nul(&tmp.to_string_lossy());
-    let wide_path = to_wide_nul(&path.to_string_lossy());
-    let sddl = to_wide_nul(ADMIN_WRITE_SDDL);
-    let mut descriptor: *mut c_void = ptr::null_mut();
-    // SAFETY: `sddl` is NUL-terminated; on success `descriptor` is a
-    // LocalAlloc'd self-relative descriptor, freed below.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut descriptor,
-            ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(last_error(
-            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-        ));
+/// The DACL of a file, or a folder with all it holds, that only
+/// administrators and SYSTEM may read. Its owner may too: that is one of them,
+/// or whoever runs gozd by hand.
+const PRIVATE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
+const PRIVATE_FOLDER_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+
+/// A security descriptor made from its text, freed on drop.
+struct Descriptor(*mut c_void);
+
+impl Descriptor {
+    fn new(sddl: &str) -> Result<Self, WinError> {
+        let sddl = to_wide_nul(sddl);
+        let mut descriptor: *mut c_void = ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated; on success `descriptor` is a
+        // LocalAlloc'd self-relative descriptor, freed on drop.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_error(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            ));
+        }
+        Ok(Self(descriptor))
     }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    let result = (|| {
+
+    /// Valid while `self` lives.
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: LocalAlloc'd by Windows for this value; freed exactly once.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Writes `bytes` to `path` as a file everyone may read and only
+/// administrators and SYSTEM may write, as [`NewFile`] does.
+pub fn write_admin_only(path: &Path, bytes: &[u8]) -> Result<(), WinError> {
+    let mut file = NewFile::create(path, ADMIN_WRITE_SDDL)?;
+    file.write(bytes)?;
+    file.commit()
+}
+
+/// A file being written beside the one it is to replace. A reader sees the
+/// old file or the whole new one, never part of it; dropped before
+/// [`Self::commit`], the new one is deleted and the old one stays.
+pub struct NewFile {
+    file: Option<Owned>,
+    tmp: Vec<u16>,
+    path: Vec<u16>,
+}
+
+// SAFETY: the handle it owns has no thread affinity.
+unsafe impl Send for NewFile {}
+
+impl NewFile {
+    /// A file only administrators and SYSTEM may read.
+    pub fn private(path: &Path) -> Result<Self, WinError> {
+        Self::create(path, PRIVATE_FILE_SDDL)
+    }
+
+    fn create(path: &Path, sddl: &str) -> Result<Self, WinError> {
+        let tmp = to_wide_nul(&path.with_extension("new").to_string_lossy());
+        let descriptor = Descriptor::new(sddl)?;
+        let attributes = descriptor.attributes();
         // A file left by an interrupted write would keep its own DACL under
         // CREATE_ALWAYS; this one is made anew with the DACL above.
-        // SAFETY: `wide_tmp` is NUL-terminated.
-        unsafe { DeleteFileW(wide_tmp.as_ptr()) };
-        // SAFETY: `wide_tmp` is NUL-terminated and `attributes` points at the
+        // SAFETY: `tmp` is NUL-terminated.
+        unsafe { DeleteFileW(tmp.as_ptr()) };
+        // SAFETY: `tmp` is NUL-terminated and `attributes` points at the
         // live descriptor for the call.
-        let file = Owned(unsafe {
+        let file = unsafe {
             CreateFileW(
-                wide_tmp.as_ptr(),
+                tmp.as_ptr(),
                 GENERIC_WRITE,
                 0,
                 &attributes,
@@ -232,16 +290,26 @@ pub fn write_admin_only(path: &Path, bytes: &[u8]) -> Result<(), WinError> {
                 FILE_ATTRIBUTE_NORMAL,
                 ptr::null_mut(),
             )
-        });
-        if file.0 == INVALID_HANDLE_VALUE {
-            let e = last_error("CreateFileW (config)");
-            core::mem::forget(file);
-            return Err(e);
+        };
+        if file == INVALID_HANDLE_VALUE {
+            return Err(last_error("CreateFileW (new file)"));
         }
+        Ok(Self {
+            file: Some(Owned(file)),
+            tmp,
+            path: to_wide_nul(&path.to_string_lossy()),
+        })
+    }
+
+    /// Adds `bytes`, less than 4 GiB of them, to the file.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), WinError> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
         let mut written = 0u32;
         // SAFETY: `file` is a live handle opened for writing; `bytes` is
         // readable for its length.
-        if unsafe {
+        let ok = unsafe {
             WriteFile(
                 file.0,
                 bytes.as_ptr(),
@@ -249,50 +317,199 @@ pub fn write_admin_only(path: &Path, bytes: &[u8]) -> Result<(), WinError> {
                 &mut written,
                 ptr::null_mut(),
             )
-        } == 0
-            || written as usize != bytes.len()
-        {
-            return Err(last_error("WriteFile (config)"));
+        };
+        if ok == 0 || written as usize != bytes.len() {
+            return Err(last_error("WriteFile (new file)"));
         }
-        // SAFETY: `file` is live.
-        if unsafe { FlushFileBuffers(file.0) } == 0 {
-            return Err(last_error("FlushFileBuffers (config)"));
+        Ok(())
+    }
+
+    /// Puts it in place of the old one, once it is on the disk.
+    pub fn commit(mut self) -> Result<(), WinError> {
+        if let Some(file) = &self.file {
+            // SAFETY: `file` is live.
+            if unsafe { FlushFileBuffers(file.0) } == 0 {
+                return Err(last_error("FlushFileBuffers (new file)"));
+            }
         }
-        drop(file);
+        // Open it could not be moved.
+        self.file = None;
         // SAFETY: both paths are NUL-terminated.
         if unsafe {
             MoveFileExW(
-                wide_tmp.as_ptr(),
-                wide_path.as_ptr(),
+                self.tmp.as_ptr(),
+                self.path.as_ptr(),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
         } == 0
         {
-            return Err(last_error("MoveFileExW (config)"));
+            return Err(last_error("MoveFileExW (new file)"));
         }
+        self.tmp.clear();
         Ok(())
-    })();
-    // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    // which documents LocalFree; freed exactly once.
-    unsafe { LocalFree(descriptor) };
-    result
+    }
+}
+
+impl Drop for NewFile {
+    fn drop(&mut self) {
+        self.file = None;
+        if !self.tmp.is_empty() {
+            // SAFETY: `tmp` is NUL-terminated; empty once moved away.
+            unsafe { DeleteFileW(self.tmp.as_ptr()) };
+        }
+    }
+}
+
+/// Makes sure `path` is a folder only administrators and SYSTEM may read or
+/// put anything in, creating it when there is none. An error when something
+/// else is there: a link, or a folder with other rights or another owner,
+/// which may have been put there to be written through or read from.
+pub fn private_folder(path: &Path) -> Result<(), WinError> {
+    let wide = to_wide_nul(&path.to_string_lossy());
+    let descriptor = Descriptor::new(PRIVATE_FOLDER_SDDL)?;
+    // SAFETY: `wide` is NUL-terminated and the attributes point at the live
+    // descriptor for the call.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &descriptor.attributes()) } == 0 {
+        let e = last_error("CreateDirectoryW (private)");
+        if e.code != ERROR_ALREADY_EXISTS {
+            return Err(e);
+        }
+    }
+    let refused = |context| WinError {
+        code: ERROR_ACCESS_DENIED,
+        context,
+    };
+    // The link itself, were it one.
+    // SAFETY: `wide` is NUL-terminated; optional pointers null.
+    let folder = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if folder == INVALID_HANDLE_VALUE {
+        return Err(last_error("CreateFileW (private folder)"));
+    }
+    let folder = Owned(folder);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `folder` is live and `info` a live out param.
+    if unsafe { GetFileInformationByHandle(folder.0, &mut info) } == 0 {
+        return Err(last_error("GetFileInformationByHandle (private folder)"));
+    }
+    let kind = info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+    if kind != FILE_ATTRIBUTE_DIRECTORY {
+        return Err(refused("the private folder is none, or a link"));
+    }
+    let (mut owner, mut sd): (PSID, *mut c_void) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: `folder` is live with READ_CONTROL; `owner` points into `sd`,
+    // which is LocalAlloc'd and freed by `Descriptor`.
+    let rc = unsafe {
+        GetSecurityInfo(
+            folder.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(WinError {
+            code: rc,
+            context: "GetSecurityInfo (private folder)",
+        });
+    }
+    let sd = Descriptor(sd);
+    if sddl_of(&sd)? != PRIVATE_FOLDER_SDDL {
+        return Err(refused("others may read the private folder"));
+    }
+    if !is_trusted_owner(owner)? {
+        return Err(refused("the private folder is somebody else's"));
+    }
+    Ok(())
+}
+
+/// The DACL of `sd` as text.
+fn sddl_of(sd: &Descriptor) -> Result<String, WinError> {
+    let (mut text, mut len): (*mut u16, u32) = (ptr::null_mut(), 0);
+    // SAFETY: `sd` holds a live descriptor; `text` is LocalAlloc'd.
+    if unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd.0,
+            1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            &mut len,
+        )
+    } == 0
+    {
+        return Err(last_error(
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW",
+        ));
+    }
+    // SAFETY: `text` has `len` wide chars, its NUL among them, and is freed
+    // exactly once.
+    unsafe {
+        let units = core::slice::from_raw_parts(text, len as usize);
+        let sddl = crate::util::from_wide_nul(units);
+        LocalFree(text.cast());
+        Ok(sddl)
+    }
+}
+
+/// Whether `owner` is SYSTEM, the administrators, or who this process runs as.
+fn is_trusted_owner(owner: PSID) -> Result<bool, WinError> {
+    for group in [WinLocalSystemSid, WinBuiltinAdministratorsSid] {
+        // SAFETY: `owner` is a valid SID for the caller's descriptor's life.
+        if unsafe { IsWellKnownSid(owner, group) } != 0 {
+            return Ok(true);
+        }
+    }
+    let token = own_token()?;
+    // A TOKEN_USER and the SID it points at, aligned for the former.
+    let mut user = [0u64; (size_of::<TOKEN_USER>() + MAX_SID_SIZE).div_ceil(8)];
+    let mut len = 0;
+    // SAFETY: `token` is live and open for query; `user` is writable for the
+    // size given and aligned for a TOKEN_USER.
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut len,
+        )
+    } == 0
+    {
+        return Err(last_error("GetTokenInformation(TokenUser)"));
+    }
+    // SAFETY: the call filled in a TOKEN_USER whose SID lies in `user`.
+    Ok(unsafe {
+        let user = &*user.as_ptr().cast::<TOKEN_USER>();
+        EqualSid(owner, user.User.Sid) != 0
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::elevation::is_elevated;
-    use crate::test_support::Scratch;
+    use crate::test_support::{Scratch, junction};
     use windows_sys::Win32::Foundation::{ERROR_NO_TOKEN, GENERIC_READ};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
-    };
+    use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
     use windows_sys::Win32::Security::{
-        CreateRestrictedToken, DACL_SECURITY_INFORMATION, ImpersonateLoggedOnUser,
-        SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_IMPERSONATE, WinBuiltinUsersSid,
+        CreateRestrictedToken, ImpersonateLoggedOnUser, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_IMPERSONATE, WinBuiltinUsersSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS, SECURITY_IDENTIFICATION,
+        PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT,
     };
     use windows_sys::Win32::System::Pipes::{
@@ -540,10 +757,14 @@ mod tests {
         write_admin_only(&path, b"index_attributes=1\n").expect("rewrite");
         assert_eq!(std::fs::read(&path).expect("read"), b"index_attributes=1\n");
         assert!(!path.with_extension("new").exists());
+        assert_eq!(dacl_of(&path), ADMIN_WRITE_SDDL);
+    }
+
+    fn dacl_of(path: &Path) -> String {
         let wide = to_wide_nul(&path.to_string_lossy());
         let mut sd: *mut c_void = ptr::null_mut();
         // SAFETY: `wide` is NUL-terminated; only the descriptor out param is
-        // asked for, and it is freed below.
+        // asked for, and `Descriptor` frees it.
         let rc = unsafe {
             GetNamedSecurityInfoW(
                 wide.as_ptr(),
@@ -557,31 +778,43 @@ mod tests {
             )
         };
         assert_eq!(rc, 0);
-        let mut text: *mut u16 = ptr::null_mut();
-        // SAFETY: `sd` is the descriptor just read; `text` is LocalAlloc'd.
-        let ok = unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd,
-                1,
-                DACL_SECURITY_INFORMATION,
-                &mut text,
-                ptr::null_mut(),
-            )
-        };
-        assert_ne!(ok, 0);
-        // SAFETY: `text` is a NUL-terminated string from the call above.
-        let sddl = unsafe {
-            let mut n = 0;
-            while *text.add(n) != 0 {
-                n += 1;
+        sddl_of(&Descriptor(sd)).expect("its text")
+    }
+
+    /// A file in a private folder replaces the one before it only when
+    /// committed, and a folder that is not private is refused.
+    #[test]
+    fn a_private_file_is_replaced_whole_or_not_at_all() {
+        let scratch = Scratch::new("private-file");
+        let folder = scratch.0.join("index");
+        private_folder(&folder).expect("made");
+        private_folder(&folder).expect("found as it was made");
+        assert_eq!(dacl_of(&folder), PRIVATE_FOLDER_SDDL);
+
+        let path = folder.join("volume.gozx");
+        let write = |parts: &[&[u8]]| {
+            let mut file = NewFile::private(&path).expect("create");
+            for part in parts {
+                file.write(part).expect("write");
             }
-            String::from_utf16_lossy(std::slice::from_raw_parts(text, n))
+            file
         };
-        // SAFETY: both were LocalAlloc'd by the calls above; freed once.
-        unsafe {
-            LocalFree(text.cast());
-            LocalFree(sd);
-        }
-        assert_eq!(sddl, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)");
+        write(&[b"fi", b"rst"]).commit().expect("commit");
+        drop(write(&[b"never done"]));
+        assert_eq!(std::fs::read(&path).expect("read"), b"first");
+        write(&[b"second"]).commit().expect("commit");
+        assert_eq!(std::fs::read(&path).expect("read"), b"second");
+        assert_eq!(dacl_of(&path), PRIVATE_FILE_SDDL);
+        assert!(!path.with_extension("new").exists());
+
+        let open = scratch.0.join("open");
+        std::fs::create_dir(&open).expect("a folder with inherited rights");
+        assert!(private_folder(&open).is_err());
+        let link = scratch.0.join("link");
+        junction(&link, &folder);
+        assert!(private_folder(&link).is_err());
+        let file = scratch.0.join("file");
+        std::fs::write(&file, "").expect("a file");
+        assert!(private_folder(&file).is_err());
     }
 }
