@@ -222,6 +222,7 @@ fn run(
         readers,
         all_read: false,
         next_save: Instant::now() + SAVE_EVERY,
+        saving: true,
     };
     let next_id = match loaded {
         Some(loaded) => serve(state, loaded),
@@ -355,6 +356,8 @@ struct WalkTail<'a> {
     all_read: bool,
     /// When an index that changed is saved all the same.
     next_save: Instant,
+    /// Whether the options wanted it saved when last asked.
+    saving: bool,
 }
 
 impl WalkTail<'_> {
@@ -445,6 +448,11 @@ impl WalkTail<'_> {
             self.check_mounted()?;
             let options = options();
             self.follow_columns(Columns::of_config(&options));
+            // Switched off, the file was deleted: the disk may go any time.
+            if options.save_fat_index && !self.saving {
+                self.next_save = Instant::now();
+            }
+            self.saving = options.save_fat_index;
             self.sync.pause(self.state.paused.load(Ordering::Relaxed));
             if self.state.rescan_asked.swap(false, Ordering::AcqRel) {
                 self.at_once = true;
@@ -1151,6 +1159,8 @@ mod tests {
         /// Where its index is saved, and the folder that is in.
         store: Arc<Store>,
         saved: PathBuf,
+        /// The option `save_fat_index`, as the tail sees it.
+        saving: Arc<AtomicBool>,
     }
 
     impl Volume {
@@ -1173,6 +1183,7 @@ mod tests {
                 tail: None,
                 store: Arc::new(Store::new(Some(saved.join("index")), || true)),
                 saved,
+                saving: Arc::new(AtomicBool::new(true)),
             }
         }
 
@@ -1203,11 +1214,13 @@ mod tests {
         /// Starts a tail that follows the columns `columns` says.
         fn start(&mut self, columns: impl Fn() -> Columns + Send + 'static) {
             let (state, store) = (self.state.clone(), self.store.clone());
+            let saving = self.saving.clone();
             let tail = tail::spawn_thread("X:\\".into(), move |stop, pulse| {
                 let options = || {
                     let columns = columns();
                     IndexConfig {
                         index_date_created: columns.contains(Column::DateCreated),
+                        save_fat_index: saving.load(Ordering::Relaxed),
                         ..IndexConfig::default()
                     }
                 };
@@ -1315,6 +1328,7 @@ mod tests {
             readers: READERS,
             all_read: false,
             next_save: Instant::now() + SAVE_EVERY,
+            saving: true,
         }
     }
 
@@ -1573,6 +1587,30 @@ mod tests {
         assert_eq!(v.saved_files().len(), 1);
         v.store.forget_unless(|_| false);
         assert!(v.saved_files().is_empty());
+    }
+
+    /// Switching saving off deletes the file, and on again writes it without
+    /// waiting for the hour: the disk may be unplugged before.
+    #[test]
+    fn saving_switched_on_again_saves_at_once() {
+        let mut v = Volume::new();
+        v.start(|| Columns::NONE);
+        v.settle();
+        let until_files = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while v.saved_files().len() != n {
+                assert!(Instant::now() < deadline, "{n} saved");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until_files(1);
+        v.saving.store(false, Ordering::Relaxed);
+        std::thread::sleep(IDLE_POLL * 3);
+        v.store.forget_unless(|_| false);
+        std::thread::sleep(IDLE_POLL * 3);
+        until_files(0);
+        v.saving.store(true, Ordering::Relaxed);
+        until_files(1);
     }
 
     /// A panic leaves an index that may be half changed: it is not saved.
