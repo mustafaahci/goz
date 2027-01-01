@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - exFAT and FAT32 volumes, off by default: gozd reads every folder once, then follows changes as they happen, and saves the index so that a restart or a disk plugged in again answers at once. Options → Indexes → FAT Volumes, or `goz --config` and `goz --volumes`, choose which volumes (fixed, removable, single ones, or only some folders of one), rescan, pause or forget one, and set a rescan interval and low disk priority.
 - Optional: files on exFAT and FAT32 disks that are not attached are found from the saved index, greyed and marked with the disk's name. The command line finds them with `--offline`.
+- USB sticks and memory cards have their own switch, also off by default. They have not been tested on real hardware yet: if one does not show up or does not update, please open an issue.
 
 ## [0.9.0] - 2026-12-25
 
