@@ -31,6 +31,7 @@ struct Node {
     name: String,
     dir: bool,
     size: u64,
+    mtime: i64,
     live: bool,
 }
 
@@ -54,6 +55,7 @@ impl Fake {
             name: String::new(),
             dir: true,
             size: 0,
+            mtime: 1,
             live: true,
         };
         Self {
@@ -107,6 +109,7 @@ impl Fake {
             name: name.to_owned(),
             dir,
             size: self.sizes,
+            mtime: 1,
             live: true,
         });
         let n = self.nodes.len() - 1;
@@ -200,7 +203,7 @@ impl Fake {
                 name_lossy: false,
                 stat: StatInfo {
                     size: n.size,
-                    mtime: 1,
+                    mtime: n.mtime,
                     attributes: if n.dir { 0x10 } else { 0x20 },
                     ..StatInfo::default()
                 },
@@ -621,6 +624,26 @@ fn a_sync_goes_on_with_the_index_of_another() {
     assert_eq!(r.id("docs\\deep"), kept);
 }
 
+/// A full read starts where files are newest, after the root.
+#[test]
+fn folders_with_the_newest_files_are_read_first() {
+    let (mut r, [_, _, inner, a, _]) = Run::sample(Style::Fat);
+    (r.fs.nodes[inner].mtime, r.fs.nodes[a].mtime) = (9, 5);
+    for n in [inner, a] {
+        r.fs.write(n);
+    }
+    r.settle();
+    r.sync.resync(&r.index, r.now);
+    let mut read = Vec::new();
+    while let Some(job) = r.sync.next_job(&mut r.index, r.now) {
+        let listing = r.fs.list(&job.path);
+        r.sync.apply(&mut r.index, listing, 5, r.now);
+        read.push(String::from_utf8(job.path).unwrap());
+    }
+    assert_eq!(read, ["", "docs\\deep", "docs", "other"]);
+    r.check();
+}
+
 /// The first read counts what it finds, a later one knows how many there are;
 /// a folder found, or gone, on the way changes neither end of it.
 #[test]
@@ -769,6 +792,7 @@ proptest! {
         ),
         pairs in any::<bool>(),
         folder_sizes in any::<bool>(),
+        seed in any::<u64>(),
     ) {
         let mut r = Run::new(if pairs { Style::Pairs } else { Style::Fat });
         if folder_sizes {
@@ -784,6 +808,8 @@ proptest! {
             if *lost {
                 r.fs.events.clear();
                 r.sync.resync(&r.index, r.now);
+                // No order of the folders may matter.
+                r.sync.fresh.sort_by_key(|(f, _)| f.0.wrapping_mul(seed | 1));
             }
             let during = |fs: &mut Fake, at| {
                 for op in if at == 0 { reading } else { using } {

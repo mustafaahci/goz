@@ -28,6 +28,7 @@
 //! waiting the index equals the volume. A lost notification breaks that until
 //! every folder has been read again, which [`TreeSync::resync`] sets off.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::fold::fold_exact;
@@ -190,9 +191,15 @@ impl TreeSync {
         self.reading = None;
         self.renamed_old = None;
         self.unread.clear();
-        // From the root down, as the first build reads them.
-        self.fresh = index.folders().map(|f| (f, now)).collect();
-        self.fresh.reverse();
+        // The root first. Then those with the newest file, as changes come
+        // where changes were; else from the root down. Any order is right: a
+        // folder read before the one above it is read by the path it had, and
+        // the one above then settles whether it is still that folder.
+        let mut folders: Vec<_> = index.folders_dated().collect();
+        if let Some((_, rest)) = folders.split_first_mut() {
+            rest.sort_by_key(|&(_, newest)| Reverse(newest));
+        }
+        self.fresh = folders.iter().rev().map(|&(f, _)| (f, now)).collect();
         self.found = self.fresh.len();
     }
 

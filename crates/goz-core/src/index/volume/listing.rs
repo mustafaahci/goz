@@ -32,10 +32,21 @@ impl VolumeIndex {
 
     /// Every folder, the root first and each before the ones in it.
     pub fn folders(&self) -> impl Iterator<Item = Frn> + '_ {
+        self.folder_entries().map(|idx| self.entries.frn(idx))
+    }
+
+    fn folder_entries(&self) -> impl Iterator<Item = EntryIdx> + '_ {
         core::iter::once(self.root)
             .chain(self.subtree_entries(self.root))
             .filter(|&idx| self.entries.flags(idx).contains(EntryFlags::DIR))
-            .map(|idx| self.entries.frn(idx))
+    }
+
+    /// [`Self::folders`], each with the newest date of a file or folder in it.
+    pub(crate) fn folders_dated(&self) -> impl Iterator<Item = (Frn, Option<i64>)> + '_ {
+        self.folder_entries().map(|idx| {
+            let newest = self.children(idx).filter_map(|c| self.entry(c).mtime());
+            (self.entries.frn(idx), newest.max())
+        })
     }
 
     /// The id of the folder `frn` is in, `None` for the root.
