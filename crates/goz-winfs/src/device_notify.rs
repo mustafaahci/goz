@@ -1,4 +1,5 @@
-//! Removal notifications for the device a volume handle is open on.
+//! Notifications that a volume was attached, and that the device a volume
+//! handle is open on is to be removed.
 //!
 //! Windows refuses to remove a device while handles to it are open, and the
 //! daemon keeps each indexed volume open, so an indexed external disk could
@@ -14,13 +15,15 @@
 use core::ffi::c_void;
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_MapCrToWin32Err, CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEQUERYREMOVE,
-    CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED, CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE,
-    CM_NOTIFY_ACTION_DEVICEREMOVEPENDING, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER,
-    CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE, CM_Register_Notification, CM_Unregister_Notification,
+    CM_MapCrToWin32Err, CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL,
+    CM_NOTIFY_ACTION_DEVICEQUERYREMOVE, CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED,
+    CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE, CM_NOTIFY_ACTION_DEVICEREMOVEPENDING,
+    CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER, CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE,
+    CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CM_Register_Notification, CM_Unregister_Notification,
     CR_SUCCESS, HCMNOTIFICATION,
 };
 use windows_sys::Win32::Foundation::{ERROR_GEN_FAILURE, ERROR_SUCCESS};
+use windows_sys::Win32::System::Ioctl::GUID_DEVINTERFACE_VOLUME;
 
 use crate::error::WinError;
 use crate::volume::VolumeHandle;
@@ -39,9 +42,9 @@ pub enum DeviceEvent {
 }
 
 /// The callback a registration calls, boxed so its address is stable.
-type Callback = Box<dyn Fn(DeviceEvent) + Send + Sync>;
+type Callback = Box<dyn Fn(CM_NOTIFY_ACTION) + Send + Sync>;
 
-/// A registered removal notification, unregistered on drop.
+/// A registered notification, unregistered on drop.
 ///
 /// Never drop one inside its own callback: unregistering waits for the
 /// callbacks in flight, so it would wait for itself.
@@ -64,17 +67,61 @@ impl DeviceNotification {
         volume: &VolumeHandle,
         on_event: impl Fn(DeviceEvent) + Send + Sync + 'static,
     ) -> Result<Self, WinError> {
-        let callback: *mut Callback = Box::into_raw(Box::new(Box::new(on_event)));
         let mut filter = CM_NOTIFY_FILTER {
-            cbSize: size_of::<CM_NOTIFY_FILTER>() as u32,
             FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE,
             ..Default::default()
         };
         filter.u.DeviceHandle.hTarget = volume.as_handle();
+        // SAFETY: a device-handle filter on a live volume handle.
+        unsafe {
+            Self::with(filter, move |action| {
+                on_event(match action {
+                    CM_NOTIFY_ACTION_DEVICEQUERYREMOVE => DeviceEvent::QueryRemove,
+                    CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED => DeviceEvent::QueryRemoveFailed,
+                    CM_NOTIFY_ACTION_DEVICEREMOVEPENDING
+                    | CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE => DeviceEvent::Removed,
+                    _ => return,
+                })
+            })
+        }
+    }
+
+    /// Calls `on_arrival` for each volume attached to the machine from now
+    /// on. It comes before the volume has its drive letter, and often before
+    /// it is mounted.
+    pub fn volume_arrivals(
+        on_arrival: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, WinError> {
+        let mut filter = CM_NOTIFY_FILTER {
+            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+            ..Default::default()
+        };
+        filter.u.DeviceInterface.ClassGuid = GUID_DEVINTERFACE_VOLUME;
+        // SAFETY: a device-interface filter, which holds no handle.
+        unsafe {
+            Self::with(filter, move |action| {
+                if action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL {
+                    on_arrival();
+                }
+            })
+        }
+    }
+
+    /// Registers `on_action` for what `filter` names.
+    ///
+    /// # Safety
+    /// `filter.u` must be filled in as its `FilterType` says, with a live
+    /// handle if it has one.
+    unsafe fn with(
+        mut filter: CM_NOTIFY_FILTER,
+        on_action: impl Fn(CM_NOTIFY_ACTION) + Send + Sync + 'static,
+    ) -> Result<Self, WinError> {
+        filter.cbSize = size_of::<CM_NOTIFY_FILTER>() as u32;
+        let callback: *mut Callback = Box::into_raw(Box::new(Box::new(on_action)));
         let mut handle: HCMNOTIFICATION = core::ptr::null_mut();
-        // SAFETY: `filter` is a fully initialized device-handle filter on a
-        // live volume handle, `callback` stays valid until the registration
-        // is unregistered (see `Drop`), and `handle` is a live out-param.
+        // SAFETY: the caller vouches for `filter`, `callback` stays valid
+        // until the registration is unregistered (see `Drop`), and `handle`
+        // is a live out-param.
         let cr = unsafe {
             CM_Register_Notification(
                 &filter,
@@ -110,8 +157,7 @@ impl Drop for DeviceNotification {
     }
 }
 
-/// The registration's callback: maps the action and calls the boxed
-/// callback. Returns `ERROR_SUCCESS` to every action, which grants a query:
+/// The registration's callback: calls the boxed one. Returns `ERROR_SUCCESS` to every action, which grants a query:
 /// the callback has let go of the device by the time it returns.
 unsafe extern "system" fn on_notify(
     _notification: HCMNOTIFICATION,
@@ -120,19 +166,11 @@ unsafe extern "system" fn on_notify(
     _data: *const CM_NOTIFY_EVENT_DATA,
     _size: u32,
 ) -> u32 {
-    let event = match action {
-        CM_NOTIFY_ACTION_DEVICEQUERYREMOVE => DeviceEvent::QueryRemove,
-        CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED => DeviceEvent::QueryRemoveFailed,
-        CM_NOTIFY_ACTION_DEVICEREMOVEPENDING | CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE => {
-            DeviceEvent::Removed
-        }
-        _ => return ERROR_SUCCESS,
-    };
-    // SAFETY: `context` is the callback box `register` passed, alive until
+    // SAFETY: `context` is the callback box `with` passed, alive until
     // unregistering returns, which waits for this call to finish.
     let callback = unsafe { &*(context as *const Callback) };
     // A panic must not unwind into the system's thread pool.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(action)));
     ERROR_SUCCESS
 }
 
@@ -155,5 +193,10 @@ mod tests {
         .expect("registering on a file handle");
         drop(notification);
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn registers_for_arrivals() {
+        DeviceNotification::volume_arrivals(|| {}).expect("registering for arrivals");
     }
 }

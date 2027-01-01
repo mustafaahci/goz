@@ -61,8 +61,8 @@ use crate::tail::{self, TailHandle};
 use crate::volume_state::{VolumeKind, VolumeRegistry, VolumeState};
 use crate::walk_tail;
 
-/// Pause between supervision scans, and so the longest a volume attached
-/// meanwhile waits to be found.
+/// Pause between supervision scans. Each also lists the volumes, which finds
+/// what no notification told of, such as one unlocked or given another letter.
 const SCAN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long a scan waits for its volume listing. A listing takes milliseconds,
@@ -284,7 +284,22 @@ struct SignalState {
     posted: Vec<Posted>,
     /// The volumes should be listed now rather than at the next scan.
     relist: bool,
+    /// When to list them after the last volume attached, soonest first.
+    arrival: Vec<Instant>,
 }
+
+/// When the volumes are listed after one was attached. Windows tells of it
+/// before it is mounted and has a letter, so once is not enough; one that
+/// takes longer still is found by the next scan.
+const AFTER_ARRIVAL: [Duration; 3] = [
+    Duration::from_millis(300),
+    Duration::from_millis(1_500),
+    Duration::from_secs(5),
+];
+
+/// How long listings may put off the scan of the tails: a disk with a loose
+/// cable that comes and goes must not keep a stuck tail from its rescue.
+const SCAN_AT_LEAST: Duration = Duration::from_secs(5 * 60);
 
 /// The running supervisor's signals, for [`list_volumes_now`].
 static RUNNING: Mutex<Weak<Signals>> = Mutex::new(Weak::new());
@@ -369,19 +384,35 @@ impl Signals {
         }
     }
 
-    /// Waits until shutdown, a posted removal, a listing asked for or `until`,
-    /// and returns the removals posted, or `None` once stopped.
+    /// Has the volumes listed soon, for one that was attached.
+    fn arrived(&self) {
+        let now = Instant::now();
+        self.state.lock().arrival = AFTER_ARRIVAL.map(|after| now + after).to_vec();
+        self.wake.notify_all();
+    }
+
+    /// Waits until shutdown, a posted removal, a listing due or `until`, and
+    /// returns the removals posted, or `None` once stopped.
     fn wait(&self, until: Instant) -> Option<Vec<Posted>> {
         let mut state = self.state.lock();
-        while !state.stopped && state.posted.is_empty() && !state.relist && Instant::now() < until {
+        loop {
+            let until = state.arrival.first().map_or(until, |&due| until.min(due));
+            let woken = state.stopped || !state.posted.is_empty() || state.relist;
+            if woken || Instant::now() >= until {
+                break;
+            }
             self.wake.wait_until(&mut state, until);
         }
         (!state.stopped).then(|| std::mem::take(&mut state.posted))
     }
 
-    /// Whether a listing was asked for since the last call.
+    /// Whether a listing was asked for since the last call, or is due for a
+    /// volume that was attached.
     fn take_relist(&self) -> bool {
-        std::mem::take(&mut self.state.lock().relist)
+        let mut state = self.state.lock();
+        let (now, waiting) = (Instant::now(), state.arrival.len());
+        state.arrival.retain(|&due| due > now);
+        std::mem::take(&mut state.relist) || state.arrival.len() < waiting
     }
 
     /// Whether shutdown has begun.
@@ -1091,7 +1122,13 @@ fn drain_pending(pending: PendingRevival, mount: &str, deadline: Instant) -> Opt
 /// need no more supervision; then bring the volumes in step with the machine.
 /// Returns when the stop flag flips.
 fn scan_loop(fleet: &mut Fleet, signals: &Signals) {
-    let mut next_scan = Instant::now() + SCAN_INTERVAL;
+    let told = fleet.signals.clone();
+    // Unregistered when the loop ends.
+    let _arrivals = DeviceNotification::volume_arrivals(move || told.arrived()).inspect_err(|e| {
+        tracing::warn!(error = %e, "cannot watch for attached volumes; a scan finds them");
+    });
+    let mut scanned = Instant::now();
+    let mut next_scan = scanned + SCAN_INTERVAL;
     loop {
         // A removal is acted on as soon as it is posted, between scans: the
         // removal it asks about waits on the answer.
@@ -1107,7 +1144,7 @@ fn scan_loop(fleet: &mut Fleet, signals: &Signals) {
             // A volume found now must get its first poll a full scan
             // interval after its start, the grace `poll_revival` assumes.
             fleet.discover();
-            next_scan = Instant::now() + SCAN_INTERVAL;
+            next_scan = (Instant::now() + SCAN_INTERVAL).min(scanned + SCAN_AT_LEAST);
         }
         if Instant::now() < next_scan {
             continue;
@@ -1138,7 +1175,8 @@ fn scan_loop(fleet: &mut Fleet, signals: &Signals) {
         // and any removals it brings can take seconds.
         fleet.discover();
         fleet.settle_once_indexed();
-        next_scan = Instant::now() + SCAN_INTERVAL;
+        scanned = Instant::now();
+        next_scan = scanned + SCAN_INTERVAL;
     }
 }
 
@@ -1762,6 +1800,24 @@ mod tests {
         assert!(signals.wait(started + Duration::from_secs(20)).is_some());
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(signals.take_relist() && !signals.take_relist());
+    }
+
+    /// An attached volume has the volumes listed a few times, the first time
+    /// soon; another one meanwhile starts that over.
+    #[test]
+    fn an_attached_volume_is_looked_for_soon_and_again() {
+        let signals = signals();
+        let started = Instant::now();
+        signals.arrived();
+        signals.arrived();
+        assert!(!signals.take_relist(), "not before it can be mounted");
+        for after in AFTER_ARRIVAL {
+            signals.wait(started + Duration::from_secs(20));
+            assert!(started.elapsed() >= after && signals.take_relist());
+        }
+        let quiet = Instant::now() + Duration::from_millis(50);
+        signals.wait(quiet);
+        assert!(Instant::now() >= quiet && !signals.take_relist());
     }
 
     /// A listed volume is in the registry, `Bootstrapping`, as soon as the
