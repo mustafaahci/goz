@@ -497,7 +497,8 @@ impl WalkTail<'_> {
     fn is_scan_older_than(&self, hours: u32) -> bool {
         const HOUR: i64 = 3_600 * 10_000_000;
         let scanned = self.state.walk.lock().scanned_ft;
-        hours != 0 && scanned.is_some_and(|ft| now_filetime() - ft >= i64::from(hours) * HOUR)
+        let wait = i64::from(hours).saturating_mul(HOUR);
+        hours != 0 && scanned.is_some_and(|ft| now_filetime() - ft >= wait)
     }
 
     /// Saves the index when it is time to and it changed. The changes that
@@ -2034,6 +2035,8 @@ mod tests {
         v.state.walk.lock().scanned_ft = Some(hours_ago(5));
         assert!(tail.is_scan_older_than(5) && !tail.is_scan_older_than(6));
         assert!(!tail.is_scan_older_than(0));
+        // So many that they are no FILETIME.
+        assert!(!tail.is_scan_older_than(300_000_000));
     }
 
     /// Low while folders keep getting done, normal once none is for a second.

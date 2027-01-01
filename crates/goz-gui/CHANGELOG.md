@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- A very large `fat_rescan_hours` made gozd read every folder without end.
+
 ## [0.10.0] - 2027-01-01
 
 ### Added
