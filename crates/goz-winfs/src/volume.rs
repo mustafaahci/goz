@@ -17,6 +17,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetVolumePathNamesForVolumeNameW, OPEN_EXISTING,
 };
 
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+};
+
 use crate::error::{WinError, last_error};
 use crate::util::{from_wide_nul, to_wide_nul};
 
@@ -260,6 +266,50 @@ pub fn open_volume(guid_path: &str) -> Result<VolumeHandle, WinError> {
     Ok(VolumeHandle(handle))
 }
 
+/// Whether the disk a volume is on moves a head to read; `None` when it does
+/// not say, as many USB ones do not.
+pub fn volume_seeks(guid_path: &str) -> Option<bool> {
+    let wide = to_wide_nul(guid_path.strip_suffix('\\').unwrap_or(guid_path));
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    const LEN: usize = size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>();
+    // As bytes: the answer is a `bool` only if the driver keeps to 0 and 1.
+    let (mut answer, mut got) = ([0u8; LEN], 0);
+    // SAFETY: `wide` is a NUL-terminated path, opened without the right to
+    // read and closed by `VolumeHandle`; `query` and `answer` are readable
+    // and writable for the sizes given, and outlive the synchronous call.
+    let ok = unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let volume = VolumeHandle(handle);
+        DeviceIoControl(
+            volume.0,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            answer.as_mut_ptr().cast(),
+            LEN as u32,
+            &mut got,
+            ptr::null_mut(),
+        )
+    };
+    let at = core::mem::offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty);
+    (ok != 0 && got as usize > at).then(|| answer[at] != 0)
+}
+
 /// Total size of the volume in bytes (`GetDiskFreeSpaceExW` on its GUID path,
 /// which works for letterless volumes too). Used to size the USN journal in
 /// proportion to the volume.
@@ -278,7 +328,7 @@ pub fn volume_total_bytes(guid_path: &str) -> Result<u64, WinError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{enumerate_volumes, split_multi_sz};
+    use super::{enumerate_volumes, split_multi_sz, volume_seeks};
 
     #[test]
     fn enumerate_volumes_succeeds() {
@@ -292,6 +342,10 @@ mod tests {
             .iter()
             .find(|v| v.mounts.iter().any(|m| m == "C:\\"));
         assert!(system.is_none_or(|v| v.is_fixed && v.serial != 0));
+        for v in &volumes {
+            volume_seeks(&v.guid_path);
+        }
+        assert_eq!(volume_seeks(r"\\?\Volume{no such volume}\"), None);
     }
 
     #[test]

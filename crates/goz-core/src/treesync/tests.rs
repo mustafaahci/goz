@@ -292,7 +292,8 @@ impl Run {
         let listing = self.fs.list(&job.path);
         during(&mut self.fs, 1);
         self.drain(batch);
-        self.sync.apply(&mut self.index, listing, 5, self.now);
+        self.sync
+            .apply(&mut self.index, job.id, listing, 5, self.now);
         true
     }
 
@@ -309,7 +310,8 @@ impl Run {
         let recorded = self.fs.events.len();
         during(&mut self.fs, 1);
         self.drain_some(batch, recorded);
-        self.sync.apply(&mut self.index, listing, 5, self.now);
+        self.sync
+            .apply(&mut self.index, job.id, listing, 5, self.now);
     }
 
     /// Runs until nothing waits.
@@ -662,7 +664,7 @@ fn folders_with_the_newest_files_are_read_first() {
     let mut read = Vec::new();
     while let Some(job) = r.sync.next_job(&mut r.index, r.now) {
         let listing = r.fs.list(&job.path);
-        r.sync.apply(&mut r.index, listing, 5, r.now);
+        r.sync.apply(&mut r.index, job.id, listing, 5, r.now);
         read.push(String::from_utf8(job.path).unwrap());
     }
     assert_eq!(read, ["", "docs\\deep", "docs", "other"]);
@@ -944,6 +946,165 @@ proptest! {
                 r.turn(*batch, during);
             }
             r.now += pass;
+        }
+        r.settle();
+        r.check();
+    }
+}
+
+/// A folder that changes while it is read is read again only after that: of
+/// two listings of it the older could be applied last, for good.
+#[test]
+fn a_folder_is_not_read_twice_at_once() {
+    let (mut r, [docs, ..]) = Run::sample(Style::Fat);
+    r.fs.create(docs, "first", false);
+    r.drain(1);
+    r.now += TIMING.quiet;
+    let job = r.sync.next_job(&mut r.index, r.now).unwrap();
+    let old = r.fs.list(&job.path);
+    r.fs.create(docs, "second", false);
+    r.drain(1);
+    r.now += TIMING.quiet;
+    assert_eq!(r.sync.next_job(&mut r.index, r.now), None);
+    r.sync.apply(&mut r.index, job.id, old, 5, r.now);
+    assert!(!r.tree().contains_key("docs\\second"));
+    r.settle();
+    r.check();
+
+    // One waits as changed and as one of all: it is given out once, and the
+    // others meanwhile.
+    r.sync.resync(&r.index, r.now);
+    r.fs.create(docs, "third", false);
+    r.drain(1);
+    r.now += TIMING.quiet;
+    let jobs: Vec<Job> = std::iter::from_fn(|| r.sync.next_job(&mut r.index, r.now)).collect();
+    let paths: Vec<_> = jobs.iter().map(|j| j.path.as_slice()).collect();
+    assert_eq!(paths, [&b"docs"[..], b"", b"docs\\deep", b"other"]);
+    for job in jobs {
+        r.sync.give_up(job.id, r.now);
+    }
+    r.settle();
+    r.check();
+}
+
+/// One step of a caller that reads several folders at once.
+#[derive(Clone, Debug)]
+enum Step {
+    Change(Op),
+    /// Some of the changes are taken in, so many to a buffer.
+    Take(usize, usize),
+    Start,
+    Read(usize),
+    /// A folder read is applied once the changes recorded before its read
+    /// ended are taken in.
+    Apply(usize),
+    GiveUp(usize),
+    /// A folder being read, or one above it, is replaced as in [`Op::Replace`].
+    Replace(usize, usize, bool),
+    Lose,
+    Pass(u64),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        6 => op().prop_map(Step::Change),
+        2 => (0usize..6, 1usize..4).prop_map(|(n, batch)| Step::Take(n, batch)),
+        6 => Just(Step::Start),
+        6 => any::<usize>().prop_map(Step::Read),
+        6 => any::<usize>().prop_map(Step::Apply),
+        1 => any::<usize>().prop_map(Step::GiveUp),
+        3 => (any::<usize>(), 0usize..3, any::<bool>())
+            .prop_map(|(i, up, aside)| Step::Replace(i, up, aside)),
+        1 => Just(Step::Lose),
+        2 => (0u64..60).prop_map(Step::Pass),
+    ]
+}
+
+/// A job, and once read what its folder held and how many changes had been
+/// recorded by then.
+struct Flying {
+    job: Job,
+    read: Option<(Listing, usize)>,
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(3000))]
+
+    /// The same with several folders being read at once, and applied in
+    /// another order than they were read in.
+    #[test]
+    fn the_index_converges_however_many_are_read_at_once(
+        before in ops(25),
+        steps in prop::collection::vec(step(), 0..120),
+        pairs in any::<bool>(),
+        only in prop::sample::subsequence(vec!["a", "b\\c", "e\\a"], 0..3),
+    ) {
+        let mut r = Run::new(if pairs { Style::Pairs } else { Style::Fat });
+        r.choose(&only);
+        for op in &before {
+            run_op(&mut r.fs, op);
+        }
+        let mut flying: Vec<Flying> = Vec::new();
+        // Changes taken in so far, so that a count of them names a moment.
+        let mut taken = 0;
+        for step in &steps {
+            match step {
+                Step::Change(op) => run_op(&mut r.fs, op),
+                Step::Take(n, batch) => {
+                    let n = (*n).min(r.fs.events.len());
+                    r.drain_some(*batch, n);
+                    taken += n;
+                }
+                Step::Start => {
+                    if let Some(job) = r.sync.next_job(&mut r.index, r.now) {
+                        flying.push(Flying { job, read: None });
+                    }
+                }
+                Step::Read(i) if !flying.is_empty() => {
+                    let i = i % flying.len();
+                    let f = &mut flying[i];
+                    if f.read.is_none() {
+                        let listing = r.fs.list(&f.job.path);
+                        f.read = Some((listing, taken + r.fs.events.len()));
+                    }
+                }
+                Step::Apply(i) if !flying.is_empty() => {
+                    let f = flying.remove(i % flying.len());
+                    let Some((listing, recorded)) = f.read else {
+                        flying.push(f);
+                        continue;
+                    };
+                    let n = recorded.saturating_sub(taken);
+                    r.drain_some(2, n);
+                    taken += n;
+                    r.sync.apply(&mut r.index, f.job.id, listing, 5, r.now);
+                }
+                Step::GiveUp(i) if !flying.is_empty() => {
+                    let f = flying.remove(i % flying.len());
+                    r.sync.give_up(f.job.id, r.now);
+                }
+                Step::Replace(i, up, aside) if !flying.is_empty() => {
+                    let path = &flying[i % flying.len()].job.path;
+                    let Some(mut n) = r.fs.at(std::str::from_utf8(path).unwrap()) else {
+                        continue;
+                    };
+                    for _ in 0..*up {
+                        n = r.fs.nodes[n].parent;
+                    }
+                    let dirs = r.fs.nodes[..n].iter().filter(|n| n.live && n.dir).count();
+                    run_op(&mut r.fs, &Op::Replace(dirs, *aside, None));
+                }
+                Step::Lose => {
+                    taken += r.fs.events.len();
+                    r.fs.events.clear();
+                    r.sync.resync(&r.index, r.now);
+                }
+                Step::Pass(ms) => r.now += ms,
+                Step::Read(_) | Step::Apply(_) | Step::GiveUp(_) | Step::Replace(..) => {}
+            }
+        }
+        for f in flying {
+            r.sync.give_up(f.job.id, r.now);
         }
         r.settle();
         r.check();

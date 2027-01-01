@@ -31,6 +31,8 @@ mod offline;
 #[cfg(windows)]
 mod pulse;
 #[cfg(windows)]
+mod readers;
+#[cfg(windows)]
 mod run;
 #[cfg(windows)]
 mod saved_index;

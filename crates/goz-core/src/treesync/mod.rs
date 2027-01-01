@@ -23,6 +23,10 @@
 //! so step 3 sees it and the listing is dropped. It also means a listing never
 //! runs ahead of the changes: every one that came before it has been applied.
 //!
+//! Several folders may be read at once, each job its own steps 2 to 4, and
+//! applied in any order. One folder is never read twice at a time: the older
+//! listing could be applied last, and nothing would correct it.
+//!
 //! The watch must be open before the root is first read. Then a change to a
 //! folder after its last listing always marks it again, so when no folder is
 //! waiting the index equals the volume. A lost notification breaks that until
@@ -53,6 +57,8 @@ pub struct Timing {
 /// A folder to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
+    /// Tells it from the others being read.
+    pub id: u64,
     /// Its path from the volume's root, WTF-8; empty for the root.
     pub path: Vec<u8>,
     /// It is read because every folder is, not for a change in it.
@@ -123,8 +129,9 @@ impl Only {
 /// a disk written to without end must not keep that from ending.
 const CHANGED_IN_A_ROW: u32 = 8;
 
-/// The folder being read.
+/// A folder being read.
 struct Reading {
+    job: u64,
     folder: Frn,
     path: Vec<u8>,
     /// When it was first due, which a retry keeps.
@@ -195,7 +202,8 @@ pub struct TreeSync {
     /// How many changed folders were read since the last of `fresh`.
     changed_in_a_row: u32,
     paused: bool,
-    reading: Option<Reading>,
+    reading: Vec<Reading>,
+    next_job: u64,
     /// The old name of a rename whose new name is in the next buffer.
     renamed_old: Option<(Vec<u8>, u64)>,
     failed_in_a_row: u32,
@@ -218,7 +226,8 @@ impl TreeSync {
             found: 1,
             changed_in_a_row: 0,
             paused: false,
-            reading: None,
+            reading: Vec::new(),
+            next_job: 0,
             renamed_old: None,
             failed_in_a_row: 0,
             unread: HashSet::new(),
@@ -253,11 +262,11 @@ impl TreeSync {
 
     /// Has every folder read again: after changes were lost, when any folder
     /// may differ, or to fill a column just switched on. The index stays in
-    /// use and is right again once nothing waits. A listing under way is
+    /// use and is right again once nothing waits. The listings under way are
     /// given up.
     pub fn resync(&mut self, index: &VolumeIndex, now: u64) {
         self.waiting = Waiting::default();
-        self.reading = None;
+        self.reading.clear();
         self.renamed_old = None;
         self.unread.clear();
         // The root first. Then those with the newest file, as changes come
@@ -322,21 +331,21 @@ impl TreeSync {
         self.paused = on;
     }
 
-    /// The next folder to read, `None` while none is due.
-    ///
-    /// A job not yet applied is given up and its folder waits again.
+    /// The next folder to read, `None` while none is due that is not being
+    /// read already. Every job ends with [`Self::apply`] or [`Self::give_up`].
     pub fn next_job(&mut self, index: &mut VolumeIndex, now: u64) -> Option<Job> {
         self.settle_rename(index, now);
-        if let Some(r) = self.reading.take() {
-            self.again(&r, now);
-        }
         loop {
+            let being_read = |f: Frn| self.reading.iter().any(|r| r.folder == f);
             // Changed folders first: they are few, and a long walk of new
             // ones must not hold them up.
             let turn =
                 self.changed_in_a_row < CHANGED_IN_A_ROW || self.fresh.is_empty() || self.paused;
-            let due = self.waiting.by_due.first();
-            let due = due.filter(|(due, _)| turn && *due <= now);
+            let mut due = self.waiting.by_due.iter();
+            let due = due
+                .by_ref()
+                .take_while(|(due, _)| turn && *due <= now)
+                .find(|(_, f)| !being_read(*f));
             let (folder, since, fresh) = if let Some(&(_, folder)) = due {
                 let since = self.waiting.remove(folder).unwrap_or(now);
                 self.changed_in_a_row += 1;
@@ -344,7 +353,8 @@ impl TreeSync {
             } else if self.paused {
                 return None;
             } else {
-                let (folder, since) = self.fresh.pop()?;
+                let at = self.fresh.iter().rposition(|&(f, _)| !being_read(f))?;
+                let (folder, since) = self.fresh.remove(at);
                 self.changed_in_a_row = 0;
                 (folder, since, true)
             };
@@ -353,7 +363,10 @@ impl TreeSync {
             };
             let mut path = Vec::new();
             index.path_of(idx, &mut path);
-            self.reading = Some(Reading {
+            let job = self.next_job;
+            self.next_job += 1;
+            self.reading.push(Reading {
+                job,
                 folder,
                 path: path.clone(),
                 since,
@@ -361,24 +374,39 @@ impl TreeSync {
                 stale: false,
             });
             return Some(Job {
+                id: job,
                 path,
                 of_all: fresh,
             });
         }
     }
 
-    /// Applies what the last [`Self::next_job`]'s folder was found to hold.
-    /// Every change recorded before the read ended must have been given to
+    /// Has the folder of a job that was not read to the end wait again.
+    pub fn give_up(&mut self, job: u64, now: u64) {
+        if let Some(reading) = self.take_reading(job) {
+            self.again(&reading, now);
+        }
+    }
+
+    /// `None` for a job given up by [`Self::resync`].
+    fn take_reading(&mut self, job: u64) -> Option<Reading> {
+        let at = self.reading.iter().position(|r| r.job == job)?;
+        Some(self.reading.swap_remove(at))
+    }
+
+    /// Applies what the folder of `job` was found to hold. Every change
+    /// recorded before the read ended must have been given to
     /// [`Self::on_changes`].
     pub fn apply(
         &mut self,
         index: &mut VolumeIndex,
+        job: u64,
         listing: Listing,
         now_ft: i64,
         now: u64,
     ) -> ListingOutcome {
         self.settle_rename(index, now);
-        let Some(reading) = self.reading.take() else {
+        let Some(reading) = self.take_reading(job) else {
             return ListingOutcome::default();
         };
         if !index.is_folder(reading.folder) {
@@ -429,13 +457,13 @@ impl TreeSync {
     /// Whether every folder added has been read or tried once: the build is
     /// done, though changes made meanwhile may still wait.
     pub fn is_built(&self) -> bool {
-        self.fresh.is_empty() && !self.reading.as_ref().is_some_and(|r| r.fresh)
+        self.fresh.is_empty() && !self.reading.iter().any(|r| r.fresh)
     }
 
     /// How far the read of every folder is: how many are done, of how many
     /// known. A first build finds them as it goes.
     pub fn progress(&self) -> (usize, usize) {
-        let left = self.fresh.len() + usize::from(self.reading.as_ref().is_some_and(|r| r.fresh));
+        let left = self.fresh.len() + self.reading.iter().filter(|r| r.fresh).count();
         (self.found.saturating_sub(left), self.found)
     }
 
@@ -445,7 +473,7 @@ impl TreeSync {
         [
             self.waiting.by_since.first().map(|&(since, _)| since),
             self.fresh.first().map(|&(_, since)| since),
-            self.reading.as_ref().map(|r| r.since),
+            self.reading.iter().map(|r| r.since).min(),
             self.renamed_old.as_ref().map(|&(_, since)| since),
         ]
         .into_iter()
@@ -458,7 +486,7 @@ impl TreeSync {
     /// waits: how long the watch may be waited on.
     pub fn next_due(&self, now: u64) -> Option<u64> {
         let fresh = !self.fresh.is_empty() && !self.paused;
-        if fresh || self.reading.is_some() || self.renamed_old.is_some() {
+        if fresh || !self.reading.is_empty() || self.renamed_old.is_some() {
             return Some(0);
         }
         let &(due, _) = self.waiting.by_due.first()?;
@@ -467,7 +495,7 @@ impl TreeSync {
 
     /// Folders to be read.
     pub fn pending_folders(&self) -> usize {
-        self.waiting.of.len() + self.fresh.len() + usize::from(self.reading.is_some())
+        self.waiting.of.len() + self.fresh.len() + self.reading.len()
     }
 
     /// Listings that failed since one last succeeded.
@@ -526,10 +554,10 @@ impl TreeSync {
         // A listing under way of the folder this happened in still shows the
         // old name. Applied, it would drop a renamed folder and walk all it
         // holds again.
-        if index.is_folder(entry)
-            && let Some(r) = &mut self.reading
-        {
-            r.stale |= r.folder == from || r.folder == to;
+        if index.is_folder(entry) {
+            for r in &mut self.reading {
+                r.stale |= r.folder == from || r.folder == to;
+            }
         }
         // Whatever had the new name was replaced.
         if let Some(other) = index.child_named(to, new_name).filter(|&e| e != entry) {
@@ -567,7 +595,7 @@ impl TreeSync {
     /// Notes that `path` may name something else from here on: a listing under
     /// way at or below it is not to be trusted.
     fn path_changed(&mut self, path: &[u8]) {
-        if let Some(r) = &mut self.reading {
+        for r in &mut self.reading {
             r.stale |= is_at_or_below(&r.path, path);
         }
     }
