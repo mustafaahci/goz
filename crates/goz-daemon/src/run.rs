@@ -31,8 +31,11 @@ pub(crate) fn start_engine() -> Result<Engine> {
     let options = crate::config::init().get();
     tracing::info!(?options, "index options");
     let listed = bootstrap::list_volumes()?;
-    let fat = options.index_fat_volumes;
-    if !listed.iter().any(|v| bootstrap::kind_of(v, fat).is_some()) {
+    let selected = crate::config::selection();
+    if !listed
+        .iter()
+        .any(|v| bootstrap::kind_of(v, &selected).is_some())
+    {
         bail!("no fixed volumes to index found");
     }
     let volumes = Arc::new(VolumeRegistry::default());

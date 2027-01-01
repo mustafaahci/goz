@@ -64,6 +64,18 @@ pub enum Request {
     /// is an elevated administrator; anyone else gets an `Error` "needs
     /// administrator". Answered with the options as they now are.
     SetConfig(ConfigChange),
+    /// List the exFAT and FAT32 volumes, and which of them are indexed. This
+    /// and the next are understood when `Hello.features` lists
+    /// [`feature::CHOOSE_VOLUMES`].
+    Volumes,
+    /// Change one such volume. Accepted only from an elevated administrator,
+    /// as [`Request::SetConfig`]. Answered with [`Response::Volumes`].
+    ChangeVolume {
+        /// A mount (`X:\`, `X:`, a folder mount), a volume GUID path, a label
+        /// or a serial number (`1A2B-3C4D`), case-insensitively.
+        volume: String,
+        change: VolumeChange,
+    },
     /// Watch volumes for changes, on a connection of its own: the daemon
     /// replies [`Response::Watching`], then sends [`Response::Changed`]
     /// after the changes it applies to a watched volume, at most one frame
@@ -119,6 +131,9 @@ pub mod feature {
     /// The option `save_fat_index` is understood, and `WalkInfo` says how far
     /// a read of every folder is and when the index was saved.
     pub const SAVED_VOLUMES: &str = "volumes:saved";
+    /// `Request::Volumes`, `Request::ChangeVolume` and the option
+    /// `auto_include_removable_fat_volumes` are understood.
+    pub const CHOOSE_VOLUMES: &str = "volumes:choose";
     /// `Request::GetConfig` and `Request::SetConfig` are understood.
     pub const CONFIG: &str = "config";
 }
@@ -143,6 +158,9 @@ pub struct IndexConfig {
     /// Index fixed exFAT and FAT32 volumes too. Not one of Everything's
     /// names.
     pub index_fat_volumes: bool,
+    /// Index removable exFAT and FAT32 volumes too: sticks and cards.
+    /// Everything has the name, and the same default.
+    pub auto_include_removable_fat_volumes: bool,
     /// Keep the index of such a volume in a file, so that it can be searched
     /// at once after a start. Not one of Everything's names.
     pub save_fat_index: bool,
@@ -165,6 +183,7 @@ impl Default for IndexConfig {
             fast_attributes_sort: false,
             fast_extension_sort: false,
             index_fat_volumes: false,
+            auto_include_removable_fat_volumes: false,
             save_fat_index: true,
         }
     }
@@ -172,7 +191,7 @@ impl Default for IndexConfig {
 
 /// Every option's key, Everything's spelling, in the order the options
 /// page lists them.
-pub const CONFIG_KEYS: [&str; 13] = [
+pub const CONFIG_KEYS: [&str; 14] = [
     "index_folder_size",
     "index_date_created",
     "fast_date_created_sort",
@@ -185,6 +204,7 @@ pub const CONFIG_KEYS: [&str; 13] = [
     "fast_date_modified_sort",
     "fast_extension_sort",
     "index_fat_volumes",
+    "auto_include_removable_fat_volumes",
     "save_fat_index",
 ];
 
@@ -218,6 +238,7 @@ impl IndexConfig {
             "fast_attributes_sort" => &mut self.fast_attributes_sort,
             "fast_extension_sort" => &mut self.fast_extension_sort,
             "index_fat_volumes" => &mut self.index_fat_volumes,
+            "auto_include_removable_fat_volumes" => &mut self.auto_include_removable_fat_volumes,
             "save_fat_index" => &mut self.save_fat_index,
             _ => return None,
         })
@@ -265,6 +286,8 @@ pub struct ConfigChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_fat_volumes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_include_removable_fat_volumes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub save_fat_index: Option<bool>,
 }
 
@@ -292,10 +315,49 @@ impl ConfigChange {
             "fast_attributes_sort" => &mut self.fast_attributes_sort,
             "fast_extension_sort" => &mut self.fast_extension_sort,
             "index_fat_volumes" => &mut self.index_fat_volumes,
+            "auto_include_removable_fat_volumes" => &mut self.auto_include_removable_fat_volumes,
             "save_fat_index" => &mut self.save_fat_index,
             _ => return None,
         })
     }
+}
+
+/// What is chosen for one exFAT or FAT32 volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeChoice {
+    /// The options say: `index_fat_volumes` for a fixed one,
+    /// `auto_include_removable_fat_volumes` for a removable one.
+    #[default]
+    Auto,
+    Include,
+    Exclude,
+}
+
+/// What a [`Request::ChangeVolume`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeChange {
+    Choose(VolumeChoice),
+}
+
+/// An exFAT or FAT32 volume, attached or chosen once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FatVolume {
+    /// The volume GUID path. Two cards can have the same one, and then differ
+    /// in `serial`.
+    pub guid: String,
+    pub serial: u32,
+    pub filesystem: String,
+    pub label: String,
+    /// Empty while it is not attached.
+    pub mounts: Vec<String>,
+    pub removable: bool,
+    pub attached: bool,
+    pub choice: VolumeChoice,
+    /// Whether it is indexed while it is attached.
+    pub indexed: bool,
 }
 
 /// Parameters of one search query.
@@ -361,6 +423,8 @@ pub enum Response {
     /// Reply to [`Request::GetConfig`] and [`Request::SetConfig`]: the
     /// options as they are.
     Config(IndexConfig),
+    /// Reply to [`Request::Volumes`] and [`Request::ChangeVolume`].
+    Volumes { volumes: Vec<FatVolume> },
     /// Reply to [`Request::Watch`]: the watch is on.
     Watching,
     /// Volumes a [`Request::Watch`] watches changed since the last frame:

@@ -21,7 +21,7 @@ mod exit;
 mod help;
 
 pub use argv::{
-    Command, ConfigCommand, EsFatal, EsPlan, HelpScreen, OutputFormat, parse_argv,
+    Command, ConfigCommand, EsFatal, EsPlan, HelpScreen, OutputFormat, VolumesCommand, parse_argv,
     parse_command_line,
 };
 pub use exit::Exit;

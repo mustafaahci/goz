@@ -54,6 +54,7 @@ use goz_winfs::{DeviceEvent, DeviceNotification, VolumeInfo, WinError};
 use parking_lot::{Condvar, Mutex};
 
 use crate::bootstrap;
+use crate::config::Selection;
 use crate::pulse::{Pulse, awake_secs};
 use crate::saved_index;
 use crate::tail::{self, TailHandle};
@@ -196,43 +197,51 @@ struct VolumeChanges<'a> {
     gone: Vec<&'a str>,
 }
 
-/// Compares `listed`, the machine's volumes now, with the GUIDs of the
-/// `indexed` ones, and the filesystem and serial number each was found with
-/// (0 for an NTFS one: that is not looked at). `fat`: exFAT and FAT32 volumes
-/// are wanted.
+/// Compares `listed`, the machine's volumes now, with the `indexed` ones as
+/// each was found.
 ///
-/// A volume is gone when it is missing from the listing, when it was formatted
-/// (which keeps its GUID; the next scan finds it as what it is now), or when it
-/// is a walked one and those are not wanted. One
-/// without a name for its filesystem stays: that is a query that failed once
-/// (a waking disk), and dropping the volume for it would cost a full rebuild.
-/// A listed volume goz does not index
-/// yet is asked again every scan, so a disk that was not ready, or a BitLocker
-/// volume unlocked later, is found once its filesystem can be read.
+/// A volume is gone when it is missing from the listing or formatted with
+/// another filesystem, which keeps its GUID. A walked one also when it is not
+/// `selected` any more, or has another serial number (formatted again, or
+/// another card) or another mount, which its results' paths start with. What
+/// is there instead is found once it is let go of.
+///
+/// One without a name for its filesystem stays: that is a query that failed
+/// once (a waking disk), and dropping the volume for it would cost a full
+/// rebuild. Of a removable one it says that the card is out.
+///
+/// A listed volume goz does not index yet is asked again every scan, so a disk
+/// that was not ready, or a BitLocker volume unlocked later, is found once its
+/// filesystem can be read.
 fn diff_volumes<'a>(
-    indexed: &[(&'a str, &str, u32)],
+    indexed: &'a [VolumeInfo],
     listed: &'a [VolumeInfo],
-    fat: bool,
+    selected: &Selection,
 ) -> VolumeChanges<'a> {
-    let same = |v: &VolumeInfo, filesystem: &str, serial: u32| {
-        v.filesystem.is_empty() || v.filesystem == filesystem && (serial == 0 || v.serial == serial)
-    };
-    let kept = |guid: &str, filesystem: &str, serial: u32| {
-        listed
-            .iter()
-            .any(|v| v.guid_path == guid && same(v, filesystem, serial))
-            && (fat || !bootstrap::is_fat(filesystem))
+    let kept = |was: &VolumeInfo| {
+        let walked = bootstrap::is_fat(&was.filesystem);
+        let Some(now) = listed.iter().find(|v| v.guid_path == was.guid_path) else {
+            return false;
+        };
+        if walked && !selected.wants(was) {
+            return false;
+        }
+        if now.filesystem.is_empty() {
+            return !was.is_removable;
+        }
+        now.filesystem == was.filesystem
+            && (!walked || (now.serial, &now.mounts) == (was.serial, &was.mounts))
     };
     VolumeChanges {
         found: listed
             .iter()
-            .filter(|v| indexed.iter().all(|(guid, ..)| *guid != v.guid_path))
-            .filter_map(|v| Some((v, bootstrap::kind_of(v, fat)?)))
+            .filter(|v| indexed.iter().all(|was| was.guid_path != v.guid_path))
+            .filter_map(|v| Some((v, bootstrap::kind_of(v, selected)?)))
             .collect(),
         gone: indexed
             .iter()
-            .filter(|&&(guid, filesystem, serial)| !kept(guid, filesystem, serial))
-            .map(|&(guid, ..)| guid)
+            .filter(|was| !kept(was))
+            .map(|was| was.guid_path.as_str())
             .collect(),
     }
 }
@@ -526,8 +535,8 @@ struct Fleet {
     /// the removal can still name one, so discovery leaves it out until a
     /// listing begun after.
     removed: Vec<(String, Instant)>,
-    /// Whether exFAT and FAT32 volumes are indexed.
-    fat: fn() -> bool,
+    /// Which exFAT and FAT32 volumes are indexed.
+    selection: fn() -> Selection,
     /// Walked volumes let go of, their indexes still to be saved.
     let_go: Vec<Arc<VolumeState>>,
     /// The threads that save the earlier ones.
@@ -550,7 +559,7 @@ impl Fleet {
             signals,
             removing: HashMap::new(),
             removed: Vec::new(),
-            fat: || crate::config::current().index_fat_volumes,
+            selection: crate::config::selection,
             let_go: Vec::new(),
             savers: Vec::new(),
         }
@@ -562,27 +571,32 @@ impl Fleet {
     /// listing began, is not found.
     fn reconcile(&mut self, listed: &[VolumeInfo], taken: Instant) {
         self.removed.retain(|(_, at)| *at > taken);
+        // Once more after something was let go of: another volume may have its
+        // place.
+        if self.reconcile_once(listed) {
+            self.reconcile_once(listed);
+        }
+    }
+
+    /// Returns whether a volume was let go of.
+    fn reconcile_once(&mut self, listed: &[VolumeInfo]) -> bool {
         let current = self.volumes.current();
-        let indexed: Vec<_> = current
-            .iter()
-            .map(|v| (v.guid.as_str(), v.filesystem.as_str(), v.serial))
-            .collect();
-        let fat = (self.fat)();
-        let changes = diff_volumes(&indexed, listed, fat);
+        let indexed: Vec<_> = current.iter().map(|v| v.as_found()).collect();
+        let selected = (self.selection)();
+        let changes = diff_volumes(&indexed, listed, &selected);
+        let let_go = !changes.gone.is_empty();
         // Once shutdown has begun, stop_all stops every tail, so a volume left
         // waits for it, and a volume found now would only be stopped.
         for guid in changes.gone {
             if self.signals.stopping() {
-                return;
+                return false;
             }
             self.remove(guid);
         }
-        if !fat {
-            self.forget_let_go();
-        }
+        self.forget_let_go(&selected);
         self.save_let_go();
         if self.signals.stopping() {
-            return;
+            return false;
         }
         for (vol, kind) in changes.found {
             let guid = vol.guid_path.as_str();
@@ -604,6 +618,7 @@ impl Fleet {
             self.supervised
                 .push(Supervised::start(state, self.signals.clone()));
         }
+        let_go
     }
 
     /// Stops indexing a volume that is gone: queries leave it out from now
@@ -632,27 +647,34 @@ impl Fleet {
         notifications
     }
 
-    /// Deletes what is saved of the volumes let go of: they are not wanted any
-    /// more, attached or not.
-    fn forget_let_go(&mut self) {
-        for state in self.let_go.drain(..) {
-            if let Some(place) = &*state.saved.lock() {
+    /// Deletes what is saved of the volumes let go of that are not `selected`
+    /// any more.
+    fn forget_let_go(&mut self, selected: &Selection) {
+        self.let_go.retain(|state| {
+            let wanted = selected.wants(&state.as_found());
+            if !wanted && let Some(place) = &*state.saved.lock() {
                 place.forget();
             }
-        }
+            wanted
+        });
     }
 
     /// Saves the indexes of the volumes let go of, each on a thread of its
     /// own: the file is on another disk, which can be slow, and a removal must
-    /// not wait for it.
+    /// not wait for it. Returns once each has its file, so that a tail started
+    /// now on the same volume waits for it rather than read the file before.
     fn save_let_go(&mut self) {
         self.savers.retain(|t| !t.is_finished());
         for state in self.let_go.drain(..) {
+            let (has_file, locked) = mpsc::channel::<()>();
             let spawned = std::thread::Builder::new()
                 .name(format!("goz-save-{}", state.mount_prefix()))
-                .spawn(move || saved_index::save_what_is_left(&state));
+                .spawn(move || saved_index::save_what_is_left(&state, || drop(has_file)));
             match spawned {
-                Ok(saver) => self.savers.push(saver),
+                Ok(saver) => {
+                    self.savers.push(saver);
+                    let _ = locked.recv_timeout(SAVE_WAIT);
+                }
                 Err(e) => tracing::warn!(error = %e, "cannot start saving an index"),
             }
         }
@@ -1528,9 +1550,10 @@ mod tests {
             listed(STICK, false, true),
             listed(PLUGGED, true, true),
         ];
-        let ntfs = |guids: [&'static str; 3]| guids.map(|g| (g, "NTFS", 0));
+        let ntfs = |guids: [&str; 3]| guids.map(|g| listed(g, true, true));
+        let none = Selection::default();
         let was = ntfs([C, D, UNPLUGGED]);
-        let changes = diff_volumes(&was, &now, false);
+        let changes = diff_volumes(&was, &now, &none);
         let found: Vec<&str> = changes
             .found
             .iter()
@@ -1540,7 +1563,7 @@ mod tests {
         assert_eq!(changes.gone, [UNPLUGGED]);
 
         let was = ntfs([C, D, PLUGGED]);
-        let unchanged = diff_volumes(&was, &now, false);
+        let unchanged = diff_volumes(&was, &now, &none);
         assert!(unchanged.found.is_empty() && unchanged.gone.is_empty());
     }
 
@@ -1567,7 +1590,10 @@ mod tests {
         fleet.reconcile(&now, Instant::now());
         assert_eq!(indexed(&volumes), [C], "off unless asked for");
 
-        fleet.fat = || true;
+        fleet.selection = || Selection {
+            fixed: true,
+            ..Selection::default()
+        };
         fleet.reconcile(&now, Instant::now());
         assert_eq!(indexed(&volumes), [C, D, PLUGGED]);
         let d = volumes.current()[1].clone();
@@ -1585,24 +1611,31 @@ mod tests {
         fleet.reconcile(&misread, Instant::now());
         assert_eq!(indexed(&volumes), [C, D, PLUGGED]);
 
-        // Formatted with the same one it has another serial number.
+        // Formatted with the same one it has another serial number, and with
+        // another letter its paths start differently: either is a new volume.
+        let found = |guid: &str| {
+            let now = volumes.current();
+            now.iter().find(|v| v.guid == guid).cloned().unwrap()
+        };
         let mut again = now.clone();
         again[1].serial = 7;
+        again[2].mounts = vec![r"Z:\".into()];
+        let (d, plugged) = (found(D), found(PLUGGED));
         fleet.reconcile(&again, Instant::now());
-        assert_eq!(indexed(&volumes), [C, D, PLUGGED], "0 is not compared");
-        again[1].serial = 8;
-        let was = [(C, "NTFS", 0), (D, "exFAT", 7)];
-        assert_eq!(diff_volumes(&was, &again, true).gone, [D]);
+        assert_eq!(found(D).serial, 7);
+        assert_eq!(found(PLUGGED).mounts, again[2].mounts);
+        assert!(!Arc::ptr_eq(&d, &found(D)) && !Arc::ptr_eq(&plugged, &found(PLUGGED)));
+        let d = found(D);
+        fleet.reconcile(&again, Instant::now());
+        assert!(Arc::ptr_eq(&d, &found(D)));
 
         // Formatted with another filesystem, either way round, a volume is let
-        // go of, and the next scan finds it as what it is now.
+        // go of and found as what it is now.
         let formatted = [
             volume(C, "exFAT", true, r"C:\"),
             volume(D, "NTFS", true, r"D:\"),
             volume(PLUGGED, "exFAT", true, r"E:\"),
         ];
-        fleet.reconcile(&formatted, Instant::now());
-        assert!(indexed(&volumes).is_empty());
         fleet.reconcile(&formatted, Instant::now());
         let kinds: Vec<_> = volumes.current().iter().map(|v| v.kind).collect();
         assert_eq!(
@@ -1610,15 +1643,47 @@ mod tests {
             [VolumeKind::Walked, VolumeKind::Ntfs, VolumeKind::Walked]
         );
         fleet.reconcile(&now, Instant::now());
-        fleet.reconcile(&now, Instant::now());
         assert_eq!(indexed(&volumes), [C, D, PLUGGED]);
 
-        fleet.fat = || false;
+        fleet.selection = Selection::default;
         fleet.reconcile(&now, Instant::now());
         assert_eq!(indexed(&volumes), [C]);
         for s in &mut fleet.supervised {
             settle_start(s);
         }
+    }
+
+    /// A stick or a card is indexed when those are wanted, or when it is chosen
+    /// by itself, and let go of as soon as it has no filesystem: the card is
+    /// out of its reader.
+    #[test]
+    fn a_removable_volume_is_indexed_when_chosen() {
+        let stick = VolumeInfo {
+            filesystem: "exFAT".into(),
+            mounts: vec![r"F:\".into()],
+            is_removable: true,
+            serial: 3,
+            ..listed(STICK, false, false)
+        };
+        let out = VolumeInfo {
+            filesystem: String::new(),
+            serial: 0,
+            ..stick.clone()
+        };
+        let removable = Selection {
+            removable: true,
+            ..Selection::default()
+        };
+        let fixed = Selection {
+            fixed: true,
+            ..Selection::default()
+        };
+        let now = [stick.clone()];
+        let found = |selected| diff_volumes(&[], &now, selected).found.len();
+        assert_eq!((found(&removable), found(&fixed)), (1, 0));
+        assert_eq!(diff_volumes(&now, &[out], &removable).gone, [STICK]);
+        assert_eq!(diff_volumes(&now, &now, &fixed).gone, [STICK]);
+        assert!(diff_volumes(&now, &now, &removable).gone.is_empty());
     }
 
     /// A listing asked for wakes the supervision thread, once.

@@ -23,7 +23,7 @@ use goz_core::index::saved::{
     Limits, SavedError, SavedHeader, SavedReader, SavedWriter, VolumeIdentity,
 };
 use goz_core::index::{Columns, VolumeIndex};
-use goz_winfs::NewFile;
+use goz_winfs::{NewFile, VolumeInfo};
 use parking_lot::{Mutex, MutexGuard};
 
 use crate::local_clock::now_filetime;
@@ -49,6 +49,8 @@ pub(crate) struct Store {
 
 struct Slot {
     path: PathBuf,
+    /// The volume it is of, unless it is known from the file alone.
+    volume: Option<VolumeInfo>,
     /// How often the file was deleted for good.
     epoch: AtomicU64,
     file: Mutex<()>,
@@ -82,9 +84,16 @@ impl Store {
         }
     }
 
-    /// Where the index of the volume `identity` goes.
-    pub(crate) fn place(&self, identity: VolumeIdentity) -> Option<Place> {
-        let slot = self.slot(self.dir.as_ref()?.join(file_name(&identity)));
+    /// Where the index of `volume`, `total_bytes` in size, goes.
+    pub(crate) fn place(&self, volume: VolumeInfo, total_bytes: u64) -> Option<Place> {
+        let identity = VolumeIdentity {
+            guid: volume.guid_path.clone(),
+            serial: volume.serial,
+            total_bytes,
+            filesystem: volume.filesystem.clone(),
+        };
+        let path = self.dir.as_ref()?.join(file_name(&identity));
+        let slot = self.slot(path, Some(volume));
         Some(Place {
             epoch: slot.epoch.load(Ordering::Acquire),
             slot,
@@ -93,10 +102,11 @@ impl Store {
         })
     }
 
-    fn slot(&self, path: PathBuf) -> Arc<Slot> {
+    fn slot(&self, path: PathBuf, volume: Option<VolumeInfo>) -> Arc<Slot> {
         let new = |path: &PathBuf| {
             Arc::new(Slot {
                 path: path.clone(),
+                volume,
                 epoch: AtomicU64::new(0),
                 file: Mutex::new(()),
             })
@@ -105,19 +115,27 @@ impl Store {
         slots.entry(path).or_insert_with_key(new).clone()
     }
 
-    /// Deletes every saved index, for good unless it is saved again by a tail
-    /// that starts later.
-    pub(crate) fn forget_all(&self) {
+    /// Deletes the saved index of every volume but those to `keep`, for good
+    /// unless it is saved again by a tail that starts later.
+    pub(crate) fn forget_unless(&self, keep: impl Fn(&VolumeInfo) -> bool) {
         let Some(dir) = &self.dir else {
             return;
         };
         // A file being written for the first time is not there yet.
         let known: Vec<_> = self.slots.lock().values().cloned().collect();
-        known.iter().for_each(|slot| slot.forget());
+        for slot in &known {
+            if !slot.volume.as_ref().is_some_and(&keep) {
+                slot.forget();
+            }
+        }
         let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
         for path in files.map(|f| f.path()) {
-            if path.extension().is_some_and(|e| e == EXTENSION) {
-                self.slot(path).forget();
+            let seen = known.iter().any(|slot| slot.path == path);
+            if !seen && path.extension().is_some_and(|e| e == EXTENSION) {
+                let of = header_of(&path).map(|h| volume_of(&h));
+                if !of.as_ref().is_some_and(&keep) {
+                    self.slot(path, of).forget();
+                }
             }
         }
     }
@@ -138,6 +156,24 @@ fn delete(path: &Path) {
         Err(e) => {
             tracing::warn!(file = %path.display(), error = %e, "a saved index cannot be deleted");
         }
+    }
+}
+
+fn header_of(path: &Path) -> Option<SavedHeader> {
+    let file = BufReader::new(File::open(path).ok()?);
+    Some(SavedReader::open(file).ok()?.header().clone())
+}
+
+/// The volume a saved index is of, as it was last found.
+fn volume_of(header: &SavedHeader) -> VolumeInfo {
+    VolumeInfo {
+        guid_path: header.volume.guid.clone(),
+        mounts: header.mounts.clone(),
+        is_fixed: !header.removable,
+        is_removable: header.removable,
+        filesystem: header.volume.filesystem.clone(),
+        serial: header.volume.serial,
+        label: header.label.clone(),
     }
 }
 
@@ -289,6 +325,7 @@ impl Place {
         let header = SavedHeader {
             volume: self.identity.clone(),
             label: state.label.clone(),
+            removable: state.is_removable,
             mounts: state.mounts.clone(),
             saved_ft,
             scanned_ft: state.walk.lock().scanned_ft.unwrap_or_default(),
@@ -329,12 +366,14 @@ impl Place {
 }
 
 /// Saves the index a tail left in memory, if it changed since it was saved
-/// last. For a volume let go of: nothing writes its index any more.
-pub(crate) fn save_what_is_left(state: &VolumeState) {
+/// last. For a volume let go of: nothing writes its index any more. Calls
+/// `has_file` once it has the file to itself.
+pub(crate) fn save_what_is_left(state: &VolumeState, has_file: impl FnOnce()) {
     let place = state.saved.lock().clone();
     let Some((place, file)) = place.as_ref().and_then(|p| Some((p, p.lock(|| true)?))) else {
         return;
     };
+    has_file();
     // A tail that runs, or that panicked, has left none.
     if state.walk_next_id.load(Ordering::Acquire) == 0 || !is_unsaved(state) {
         return;

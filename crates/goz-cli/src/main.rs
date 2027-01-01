@@ -72,7 +72,7 @@ fn not_unicode(text: &str) -> EsFatal {
 
 fn main() -> ExitCode {
     match parse_command() {
-        Ok(Command::Run(plan)) => execute(plan),
+        Ok(Command::Run(plan)) => execute(*plan),
         Ok(Command::Help(screen)) => print(&help(screen)),
         Ok(Command::Version) => print(&format!("{VERSION_LINE}\n")),
         Err(fatal) => {
@@ -119,7 +119,9 @@ use win::execute;
 mod win {
     use super::client::{Client, ClientError};
     use super::timing::Timing;
-    use goz_core::escompat::{ConfigCommand, EsPlan, Exit, OutputFormat, VERSION_LINE};
+    use goz_core::escompat::{
+        ConfigCommand, EsPlan, Exit, OutputFormat, VERSION_LINE, VolumesCommand,
+    };
     use goz_core::output::{
         CsvOptions, DigitGrouping, Format, ListKind, ListOptions, PlainOptions, ResultWriter,
         filetime_to_unix_ms,
@@ -168,7 +170,8 @@ mod win {
 
         // gozd judges a change of its options by the token the connection
         // carries, so that one connection shows it.
-        let identify = matches!(plan.config, Some(ConfigCommand::Set(_)));
+        let identify = matches!(plan.config, Some(ConfigCommand::Set(_)))
+            || matches!(plan.volumes, Some(VolumesCommand::Change { .. }));
         let mut connection = match Client::connect(plan.insecure_no_server_check, identify) {
             Ok(c) => c,
             Err(ClientError::Unreachable) => {
@@ -201,6 +204,10 @@ mod win {
         if let Some(command) = plan.config {
             require(&mut connection, feature::CONFIG, "--config")?;
             return config(&mut connection, command);
+        }
+        if let Some(command) = plan.volumes {
+            require(&mut connection, feature::CHOOSE_VOLUMES, "--volumes")?;
+            return volumes(&mut connection, command);
         }
 
         let query = build_query(&plan);
@@ -566,17 +573,37 @@ mod win {
                 }
                 Ok(super::print(&out))
             }
-            Ok(Response::Error { message, .. }) => {
-                eprintln!("goz: {message}");
-                if message.starts_with("needs administrator") {
-                    eprintln!(
-                        "goz: run goz --config set from an elevated prompt (Run as administrator)"
-                    );
-                }
-                Err(Exit::BadParam.into())
-            }
+            Ok(Response::Error { message, .. }) => Err(change_refused(&message, "--config set")),
             Ok(_) => {
                 eprintln!("goz: unexpected reply to --config");
+                Err(Exit::Protocol.into())
+            }
+            Err(error) => Err(request_failed(error)),
+        }
+    }
+
+    fn change_refused(message: &str, switch: &str) -> ExitCode {
+        eprintln!("goz: {message}");
+        if message.starts_with("needs administrator") {
+            eprintln!("goz: run goz {switch} from an elevated prompt (Run as administrator)");
+        }
+        Exit::BadParam.into()
+    }
+
+    /// `--volumes list` prints the exFAT and FAT32 volumes and which of them
+    /// gozd indexes; a change prints them as they now are.
+    fn volumes(connection: &mut Client, command: VolumesCommand) -> Result<ExitCode, ExitCode> {
+        let request = match command {
+            VolumesCommand::List => Request::Volumes,
+            VolumesCommand::Change { volume, change } => Request::ChangeVolume { volume, change },
+        };
+        match connection.request(&request) {
+            Ok(Response::Volumes { volumes }) => {
+                Ok(super::print(&super::status::fat_volumes(&volumes)))
+            }
+            Ok(Response::Error { message, .. }) => Err(change_refused(&message, "--volumes")),
+            Ok(_) => {
+                eprintln!("goz: unexpected reply to --volumes");
                 Err(Exit::Protocol.into())
             }
             Err(error) => Err(request_failed(error)),

@@ -26,8 +26,8 @@ pub use frame::{
     decode_response_frame, encode_frame, encode_request, encode_response, encode_response_frame,
 };
 pub use types::{
-    CONFIG_KEYS, ColumnStatus, ConfigChange, DaemonStatus, IndexConfig, MAX_CLIENT_FRAME,
-    MAX_SERVER_FRAME, MemPair, PAGE_ROWS, PIPE_NAME, PROTO_VERSION, ProtoError, QueryRequest,
-    QueryResults, Request, Response, ResultItem, SERVICE_NAME, VolumeGen, VolumeMemory,
-    VolumeStatus, WalkInfo, feature,
+    CONFIG_KEYS, ColumnStatus, ConfigChange, DaemonStatus, FatVolume, IndexConfig,
+    MAX_CLIENT_FRAME, MAX_SERVER_FRAME, MemPair, PAGE_ROWS, PIPE_NAME, PROTO_VERSION, ProtoError,
+    QueryRequest, QueryResults, Request, Response, ResultItem, SERVICE_NAME, VolumeChange,
+    VolumeChoice, VolumeGen, VolumeMemory, VolumeStatus, WalkInfo, feature,
 };

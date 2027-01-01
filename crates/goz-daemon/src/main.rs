@@ -21,6 +21,8 @@ mod bootstrap;
 #[cfg(windows)]
 mod config;
 #[cfg(windows)]
+mod fat_volumes;
+#[cfg(windows)]
 mod folder_sizes;
 #[cfg(windows)]
 mod local_clock;

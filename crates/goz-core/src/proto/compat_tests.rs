@@ -368,6 +368,21 @@ fn every_new_frame_round_trips() {
     for key in CONFIG_KEYS {
         assert!(json.contains(&format!(r#""{key}":true"#)), "{json}");
     }
+    assert_eq!(rt_request(&Request::Volumes), r#"{"t":"Volumes"}"#);
+    assert_eq!(
+        rt_request(&Request::ChangeVolume {
+            volume: "X:".into(),
+            change: VolumeChange::Choose(VolumeChoice::Exclude),
+        }),
+        r#"{"t":"ChangeVolume","volume":"X:","change":{"choose":"exclude"}}"#
+    );
+    rt_response(&Response::Volumes {
+        volumes: vec![FatVolume {
+            guid: r"\\?\Volume{1}\".into(),
+            attached: true,
+            ..FatVolume::default()
+        }],
+    });
     for key in NEW_KEYS {
         let mut q = query(key);
         q.want_ctime = true;
@@ -397,6 +412,7 @@ fn every_new_frame_round_trips() {
         feature::INDEXED_RECENT_CHANGES,
         feature::FAT_VOLUMES,
         feature::SAVED_VOLUMES,
+        feature::CHOOSE_VOLUMES,
         feature::CONFIG,
     ]
     .map(String::from)
@@ -650,6 +666,11 @@ fn a_new_client_reads_an_old_daemon() {
         },
         Request::GetConfig,
         Request::SetConfig(ConfigChange::default()),
+        Request::Volumes,
+        Request::ChangeVolume {
+            volume: "X:".into(),
+            change: VolumeChange::Choose(VolumeChoice::Include),
+        },
     ];
     refused.extend(NEW_KEYS.map(|k| Request::Query(query(k))));
     for req in refused {

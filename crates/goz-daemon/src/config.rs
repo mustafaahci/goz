@@ -6,20 +6,87 @@
 //! is one an ordinary user cannot create first and point elsewhere.
 //!
 //! The file is Everything's `key=0|1` lines under its key names. A key
-//! missing, unknown or malformed keeps Everything's default.
+//! missing, unknown or malformed keeps Everything's default. After them comes
+//! a `volume=` line for each exFAT or FAT32 volume chosen by itself, in JSON.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use goz_core::index::Columns;
 
-use goz_core::proto::{CONFIG_KEYS, ConfigChange, IndexConfig};
+use goz_core::proto::{CONFIG_KEYS, ConfigChange, IndexConfig, VolumeChoice};
+use goz_winfs::VolumeInfo;
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 
 /// The options, and the file they persist in.
 pub(crate) struct ConfigStore {
     path: Option<PathBuf>,
-    current: RwLock<IndexConfig>,
+    current: RwLock<Options>,
+}
+
+#[derive(Clone, Default)]
+struct Options {
+    config: IndexConfig,
+    chosen: Vec<Chosen>,
+}
+
+/// An exFAT or FAT32 volume chosen, or not, whatever the options say of all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Chosen {
+    pub guid: String,
+    pub serial: u32,
+    pub filesystem: String,
+    pub label: String,
+    pub removable: bool,
+    pub include: bool,
+}
+
+impl Chosen {
+    pub(crate) fn is(&self, vol: &VolumeInfo) -> bool {
+        self.guid == vol.guid_path && self.serial == vol.serial && self.filesystem == vol.filesystem
+    }
+
+    /// The volume as it was when it was chosen, without its mounts.
+    pub(crate) fn volume(&self) -> VolumeInfo {
+        VolumeInfo {
+            guid_path: self.guid.clone(),
+            mounts: Vec::new(),
+            is_fixed: !self.removable,
+            is_removable: self.removable,
+            filesystem: self.filesystem.clone(),
+            serial: self.serial,
+            label: self.label.clone(),
+        }
+    }
+}
+
+/// Which exFAT and FAT32 volumes are to be indexed.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Selection {
+    pub fixed: bool,
+    pub removable: bool,
+    pub chosen: Vec<Chosen>,
+}
+
+impl Selection {
+    pub(crate) fn choice(&self, vol: &VolumeInfo) -> VolumeChoice {
+        match self.chosen.iter().find(|c| c.is(vol)) {
+            None => VolumeChoice::Auto,
+            Some(c) if c.include => VolumeChoice::Include,
+            Some(_) => VolumeChoice::Exclude,
+        }
+    }
+
+    pub(crate) fn wants(&self, vol: &VolumeInfo) -> bool {
+        match self.choice(vol) {
+            VolumeChoice::Include => true,
+            VolumeChoice::Exclude => false,
+            VolumeChoice::Auto if vol.is_removable => self.removable,
+            VolumeChoice::Auto => self.fixed,
+        }
+    }
 }
 
 impl ConfigStore {
@@ -29,7 +96,7 @@ impl ConfigStore {
         let current = path
             .as_deref()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .map_or_else(IndexConfig::default, |text| parse(&text));
+            .map_or_else(Options::default, |text| parse(&text));
         Self {
             path,
             current: RwLock::new(current),
@@ -37,14 +104,47 @@ impl ConfigStore {
     }
 
     pub(crate) fn get(&self) -> IndexConfig {
-        *self.current.read()
+        self.current.read().config
+    }
+
+    pub(crate) fn selection(&self) -> Selection {
+        let now = self.current.read();
+        Selection {
+            fixed: now.config.index_fat_volumes,
+            removable: now.config.auto_include_removable_fat_volumes,
+            chosen: now.chosen.clone(),
+        }
     }
 
     /// Applies `change`, writes the file, and returns the options as they
     /// now are. The options change in memory only once the file holds them.
     pub(crate) fn set(&self, change: &ConfigChange) -> Result<IndexConfig, String> {
+        self.change(|options| options.config = options.config.with(change))
+            .map(|options| options.config)
+    }
+
+    /// Chooses `vol` or leaves it to the options again, as [`Self::set`].
+    pub(crate) fn choose(&self, vol: &VolumeInfo, choice: VolumeChoice) -> Result<(), String> {
+        self.change(|options| {
+            options.chosen.retain(|c| !c.is(vol));
+            if choice != VolumeChoice::Auto {
+                options.chosen.push(Chosen {
+                    guid: vol.guid_path.clone(),
+                    serial: vol.serial,
+                    filesystem: vol.filesystem.clone(),
+                    label: vol.label.clone(),
+                    removable: vol.is_removable,
+                    include: choice == VolumeChoice::Include,
+                });
+            }
+        })
+        .map(drop)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Options)) -> Result<Options, String> {
         let mut current = self.current.write();
-        let next = current.with(change);
+        let mut next = current.clone();
+        change(&mut next);
         if let Some(path) = &self.path {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)
@@ -53,7 +153,7 @@ impl ConfigStore {
             goz_winfs::write_admin_only(path, render(&next).as_bytes())
                 .map_err(|e| format!("writing {}: {e}", path.display()))?;
         }
-        *current = next;
+        *current = next.clone();
         Ok(next)
     }
 }
@@ -79,6 +179,13 @@ pub(crate) fn current() -> IndexConfig {
         .map_or_else(IndexConfig::default, ConfigStore::get)
 }
 
+/// Which exFAT and FAT32 volumes the options choose.
+pub(crate) fn selection() -> Selection {
+    STORE
+        .get()
+        .map_or_else(Selection::default, ConfigStore::selection)
+}
+
 /// The folder the options are kept in; `None` in a process that never loaded
 /// them, and has nothing of the daemon's to keep either.
 pub(crate) fn dir() -> Option<&'static Path> {
@@ -91,28 +198,34 @@ pub(crate) fn wanted_columns() -> Columns {
 }
 
 /// Reads Everything's `key=value` lines; a value is on unless it is `0`.
-fn parse(text: &str) -> IndexConfig {
-    let mut config = IndexConfig::default();
+fn parse(text: &str) -> Options {
+    let mut options = Options::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let value = value.trim();
-        if let (Some(slot), true) = (config.slot(key.trim()), matches!(value, "0" | "1")) {
+        let (key, value) = (key.trim(), value.trim());
+        if key == "volume" {
+            options.chosen.extend(serde_json::from_str::<Chosen>(value));
+        } else if let (Some(slot), true) = (options.config.slot(key), matches!(value, "0" | "1")) {
             *slot = value == "1";
         }
     }
-    config
+    options
 }
 
-fn render(config: &IndexConfig) -> String {
+fn render(options: &Options) -> String {
     let mut out = String::from(
         "; gozd's index options, under Everything 1.5's names. Change them with\r\n\
          ; `goz --config set key=0|1` from an elevated prompt.\r\n[gozd]\r\n",
     );
     for key in CONFIG_KEYS {
-        let on = config.get(key).unwrap_or(false);
+        let on = options.config.get(key).unwrap_or(false);
         out.push_str(&format!("{key}={}\r\n", u8::from(on)));
+    }
+    for chosen in &options.chosen {
+        let json = serde_json::to_string(chosen).unwrap_or_default();
+        out.push_str(&format!("volume={json}\r\n"));
     }
     out
 }
@@ -149,11 +262,57 @@ mod tests {
 
     #[test]
     fn a_bad_line_keeps_the_default() {
-        let c = parse("index_date_created=1\nfast_size_sort=0\nindex_attributes=yes\nnoise\nfoo=1");
+        let parsed = |text: &str| parse(text).config;
+        let c =
+            parsed("index_date_created=1\nfast_size_sort=0\nindex_attributes=yes\nnoise\nfoo=1");
         assert!(c.index_date_created && !c.fast_size_sort);
         assert!(!c.index_attributes);
         assert!(c.index_folder_size);
-        assert_eq!(parse(&render(&c)), c);
+        let options = Options {
+            config: c,
+            ..Options::default()
+        };
+        assert_eq!(parsed(&render(&options)), c);
+    }
+
+    /// A volume's own choice wins over the options, for that volume alone: the
+    /// one that has its GUID after a format, or the next card, is another.
+    #[test]
+    fn volumes_are_chosen_one_by_one() {
+        let dir = std::env::temp_dir().join(format!("gozd-chosen-{}", std::process::id()));
+        let path = dir.join("gozd.ini");
+        let volume = |serial, is_removable| VolumeInfo {
+            guid_path: "guid".into(),
+            serial,
+            is_removable,
+            is_fixed: !is_removable,
+            filesystem: "exFAT".into(),
+            label: "a = b\r\nvolume={}".into(),
+            ..VolumeInfo::default()
+        };
+        let (disk, card) = (volume(1, false), volume(2, true));
+        let store = ConfigStore::load(Some(path.clone()));
+        let wants = |store: &ConfigStore| [&disk, &card].map(|v| store.selection().wants(v));
+        assert_eq!(wants(&store), [false, false]);
+        store.choose(&card, VolumeChoice::Include).expect("written");
+        assert_eq!(wants(&store), [false, true]);
+        let on = ConfigChange {
+            index_fat_volumes: Some(true),
+            ..ConfigChange::default()
+        };
+        store.set(&on).expect("written");
+        store.choose(&disk, VolumeChoice::Exclude).expect("written");
+        assert_eq!(wants(&store), [false, true]);
+
+        let again = ConfigStore::load(Some(path));
+        assert_eq!(again.selection().chosen, store.selection().chosen);
+        assert_eq!(again.get(), store.get());
+        for vol in [&disk, &card] {
+            again.choose(vol, VolumeChoice::Auto).expect("written");
+        }
+        assert_eq!(wants(&again), [true, false]);
+        assert!(again.selection().chosen.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

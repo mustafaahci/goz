@@ -37,7 +37,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use goz_core::dir_list;
-use goz_core::index::saved::VolumeIdentity;
 use goz_core::index::{
     Column, Columns, FrnMap, ListedEntry, ListingOutcome, StatInfo, VolumeIndex, WALK_ROOT_FRN,
 };
@@ -237,12 +236,7 @@ fn place_of(
     root: &str,
     store: &Store,
 ) -> Result<Option<Place>, goz_winfs::WinError> {
-    Ok(store.place(VolumeIdentity {
-        guid: state.guid.clone(),
-        serial: state.serial,
-        total_bytes: goz_winfs::volume_total_bytes(root)?,
-        filesystem: state.filesystem.clone(),
-    }))
+    Ok(store.place(state.as_found(), goz_winfs::volume_total_bytes(root)?))
 }
 
 /// The saved index, ready to be served.
@@ -1042,7 +1036,7 @@ mod tests {
         /// Stops the tail and finds the volume anew, as after a start of gozd.
         fn restart(&mut self) {
             self.tail.take().unwrap().shutdown();
-            saved_index::save_what_is_left(&self.state);
+            saved_index::save_what_is_left(&self.state, || ());
             self.state = Self::found(&self.state.guid);
         }
 
@@ -1342,7 +1336,7 @@ mod tests {
             drop(file);
         });
         assert!(v.saved_files().is_empty());
-        saved_index::save_what_is_left(&v.state);
+        saved_index::save_what_is_left(&v.state, || ());
         assert!(v.saved_files().is_empty());
 
         v.state = Volume::found(&v.state.guid);
@@ -1350,7 +1344,9 @@ mod tests {
         v.settle();
         v.restart();
         assert_eq!(v.saved_files().len(), 1);
-        v.store.forget_all();
+        v.store.forget_unless(|of| of.filesystem == "exFAT");
+        assert_eq!(v.saved_files().len(), 1);
+        v.store.forget_unless(|_| false);
         assert!(v.saved_files().is_empty());
     }
 
@@ -1361,11 +1357,11 @@ mod tests {
         v.start(|| Columns::NONE);
         v.settle();
         v.tail.take().unwrap().shutdown();
-        v.store.forget_all();
+        v.store.forget_unless(|_| false);
         *v.state.saved.lock() = place_of(&v.state, &v.state.guid, &v.store).unwrap();
         v.state.saved_generation.store(u64::MAX, Ordering::Release);
         v.state.walk_next_id.store(0, Ordering::Release);
-        saved_index::save_what_is_left(&v.state);
+        saved_index::save_what_is_left(&v.state, || ());
         assert!(v.saved_files().is_empty());
     }
 

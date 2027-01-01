@@ -66,6 +66,8 @@ pub(crate) struct VolumeState {
     /// and empty for another.
     pub serial: u32,
     pub label: String,
+    /// A walked volume on a stick or a card.
+    pub is_removable: bool,
     /// Builds of a walked volume's index so far: what sets the ids of one
     /// apart from those of the next.
     pub walks: AtomicU16,
@@ -126,6 +128,7 @@ impl VolumeState {
             filesystem: vol.filesystem.clone(),
             serial: vol.serial,
             label: vol.label.clone(),
+            is_removable: vol.is_removable,
             index: RwLock::new(VolumeIndex::new(WALK_ROOT_FRN, FrnMap::sparse())),
             ..Self::found(vol.guid_path.clone(), vol.mounts.clone())
         }
@@ -142,6 +145,7 @@ impl VolumeState {
             filesystem: "NTFS".into(),
             serial: 0,
             label: String::new(),
+            is_removable: false,
             walks: AtomicU16::new(0),
             walk: Mutex::new(WalkInfo::default()),
             walk_next_id: AtomicU64::new(0),
@@ -156,6 +160,19 @@ impl VolumeState {
             published_generation: AtomicU64::new(0),
             column_build: Mutex::new(ColumnBuild::default()),
             tailless_columns: AtomicBool::new(false),
+        }
+    }
+
+    /// The volume as a listing gave it when it was found.
+    pub(crate) fn as_found(&self) -> VolumeInfo {
+        VolumeInfo {
+            guid_path: self.guid.clone(),
+            mounts: self.mounts.clone(),
+            is_fixed: !self.is_removable,
+            is_removable: self.is_removable,
+            filesystem: self.filesystem.clone(),
+            serial: self.serial,
+            label: self.label.clone(),
         }
     }
 

@@ -76,7 +76,7 @@
 
 use super::Exit;
 use super::es_only::ES_ONLY_SWITCHES;
-use crate::proto::{CONFIG_KEYS, ConfigChange};
+use crate::proto::{CONFIG_KEYS, ConfigChange, VolumeChange, VolumeChoice};
 use crate::query::{ContentQuery, QueryError};
 use crate::types::{EsColumn, SortDir, SortKey, SortSpec};
 
@@ -84,7 +84,7 @@ use crate::types::{EsColumn, SortDir, SortKey, SortSpec};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Search, or report on the daemon, as the plan says.
-    Run(EsPlan),
+    Run(Box<EsPlan>),
     /// Print a help screen, without contacting the daemon.
     Help(HelpScreen),
     /// Print goz's own version, without contacting the daemon.
@@ -195,6 +195,9 @@ pub struct EsPlan {
     /// Native `--config get` or `--config set KEY=0|1...`: read or change
     /// gozd's index options instead of searching.
     pub config: Option<ConfigCommand>,
+    /// Native `--volumes list` or `--volumes include X:`: read or change which
+    /// exFAT and FAT32 volumes are indexed instead of searching.
+    pub volumes: Option<VolumesCommand>,
 }
 
 /// What `--config` asks of gozd.
@@ -204,6 +207,17 @@ pub enum ConfigCommand {
     Get,
     /// Change these options (an elevated administrator only).
     Set(ConfigChange),
+}
+
+/// What `--volumes` asks of gozd.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VolumesCommand {
+    List,
+    /// Change one volume (an elevated administrator only).
+    Change {
+        volume: String,
+        change: VolumeChange,
+    },
 }
 
 impl Default for EsPlan {
@@ -235,6 +249,7 @@ impl Default for EsPlan {
             server_version: false,
             insecure_no_server_check: false,
             config: None,
+            volumes: None,
         }
     }
 }
@@ -410,6 +425,8 @@ pub(super) enum SwitchAction {
     /// Native `--config`: consume `get`, or `set` and every later token as
     /// `KEY=0|1`.
     Config,
+    /// Native `--volumes`: consume `list`, or a change and the volume's name.
+    Volumes,
     /// A help switch: stop parsing and print that screen.
     Help(HelpScreen),
     /// A version switch: stop parsing and print goz's version.
@@ -430,6 +447,7 @@ impl SwitchAction {
             SwitchAction::SortParam => Some("KEY"),
             SwitchAction::SearchParam => Some("TEXT"),
             SwitchAction::Config => Some("get|set"),
+            SwitchAction::Volumes => Some("list|include|exclude|auto"),
             SwitchAction::Format(_)
             | SwitchAction::Column(_)
             | SwitchAction::SortFixed(..)
@@ -988,6 +1006,13 @@ pub(super) const SWITCHES: &[Switch] = &[
         help: "Print gozd's index options; set KEY=0|1 ... changes them, from an elevated \
                prompt: index_date_created, index_attributes ... (see USAGE.md)",
     },
+    Switch {
+        spelling: names(&[], &["volumes"], SwitchAction::Volumes),
+        group: Group::Other,
+        quick: false,
+        help: "List the exFAT and FAT32 volumes; include X:, exclude X: or auto X: changes \
+               whether gozd indexes one, from an elevated prompt",
+    },
     row(
         &["argv"],
         Group::Other,
@@ -1402,7 +1427,7 @@ fn parse_tokens(mut tokens: impl Tokens) -> Result<Command, EsFatal> {
             .sort_dir
             .unwrap_or_else(|| SortSpec::default_for(key).dir),
     };
-    Ok(Command::Run(plan))
+    Ok(Command::Run(Box::new(plan)))
 }
 
 /// Refuses search text that gozd would refuse whatever its clock: an
@@ -1624,6 +1649,7 @@ fn apply_switch(
         SwitchAction::MatchPath(on) => pending.match_path = on,
         SwitchAction::Filter(filter) => pending.filters.push(filter.to_string()),
         SwitchAction::Config => plan.config = Some(take_config(tokens, token)?),
+        SwitchAction::Volumes => plan.volumes = Some(take_volumes(tokens, token)?),
         SwitchAction::SearchParam => pending.terms.push(take_param(tokens, token)?),
         SwitchAction::SearchRest => {
             let rest = tokens.rest();
@@ -1736,6 +1762,25 @@ fn take_config(tokens: &mut impl Tokens, token: &str) -> Result<ConfigCommand, E
     }
 }
 
+/// `--volumes`'s parameter: `list`, or a change and the volume it is of.
+fn take_volumes(tokens: &mut impl Tokens, token: &str) -> Result<VolumesCommand, EsFatal> {
+    let what = take_param(tokens, token)?;
+    let choice = match what.as_str() {
+        "list" => return Ok(VolumesCommand::List),
+        "include" => VolumeChoice::Include,
+        "exclude" => VolumeChoice::Exclude,
+        "auto" => VolumeChoice::Auto,
+        other => {
+            let want = "list, include, exclude or auto";
+            return Err(EsFatal::bad_param(token, other, want));
+        }
+    };
+    Ok(VolumesCommand::Change {
+        volume: take_param(tokens, token)?,
+        change: VolumeChange::Choose(choice),
+    })
+}
+
 /// es switch-name comparison (`es_check_param`): case-sensitive, and every
 /// dash in the canonical name optionally consumes one dash from the input.
 /// Input dashes anywhere else fail the match.
@@ -1764,7 +1809,7 @@ mod tests {
 
     fn plan(tokens: &[&str]) -> EsPlan {
         match parse(tokens).expect("expected a successful parse") {
-            Command::Run(plan) => plan,
+            Command::Run(plan) => *plan,
             other => panic!("expected a search, got {other:?}"),
         }
     }
@@ -1801,7 +1846,7 @@ mod tests {
     #[test]
     fn empty_argv_yields_default_plan() {
         // Bare `goz` stays es's list-everything search, not the help.
-        assert_eq!(parse(&[]), Ok(Command::Run(EsPlan::default())));
+        assert_eq!(parse(&[]), Ok(Command::Run(Box::default())));
         let parsed = plan(&[]);
         assert_eq!(parsed, EsPlan::default());
         assert_eq!(parsed.query, "");
@@ -2499,7 +2544,8 @@ mod tests {
 
     /// es's attribute filters become `attrib:` terms before the search
     /// text; the columns and sorts of the optional columns parse; and
-    /// `--config` reads `get`, or `set` and its `KEY=0|1` pairs.
+    /// `--config` reads `get`, or `set` and its `KEY=0|1` pairs, and
+    /// `--volumes` a change and the volume it is of.
     #[test]
     fn attribute_filters_columns_sorts_and_config() {
         assert_eq!(plan(&["/ah"]).query, "attrib:H");
@@ -2554,12 +2600,26 @@ mod tests {
         assert_eq!(change.index_attributes, Some(true));
         assert_eq!(change.fast_size_sort, Some(false));
         assert_eq!(change.index_date_created, None);
+        assert_eq!(
+            plan(&["--volumes", "list"]).volumes,
+            Some(VolumesCommand::List)
+        );
+        assert_eq!(
+            plan(&["--volumes", "exclude", "X:"]).volumes,
+            Some(VolumesCommand::Change {
+                volume: "X:".into(),
+                change: VolumeChange::Choose(VolumeChoice::Exclude),
+            })
+        );
         for bad in [
             &["--config", "set"][..],
             &["--config", "set", "bogus=1"],
             &["--config", "set", "index_attributes=2"],
             &["--config", "toggle"],
             &["--config"],
+            &["--volumes"],
+            &["--volumes", "toggle", "X:"],
+            &["--volumes", "include"],
         ] {
             assert_eq!(fatal(bad).exit_code, 4, "{bad:?}");
         }
@@ -2650,7 +2710,7 @@ mod tests {
 
     fn line(command_line: &str) -> EsPlan {
         match parse_command_line(command_line) {
-            Ok(Command::Run(plan)) => plan,
+            Ok(Command::Run(plan)) => *plan,
             other => panic!("expected a search, got {other:?}"),
         }
     }

@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::config::Selection;
 use crate::volume_state::VolumeKind;
 use anyhow::{Context, Result, bail};
 use goz_core::index::{Column, Columns, FrnMap, NTFS_ROOT_FRN, VolumeIndex};
@@ -64,16 +65,21 @@ pub(crate) fn list_volumes() -> Result<Vec<VolumeInfo>> {
     enumerate_volumes().context("enumerating volumes")
 }
 
-/// How goz indexes `vol`, `None` when it does not: a fixed NTFS volume, or
-/// with `fat` a fixed exFAT or FAT32 one that is mounted. One that is not is
-/// a system partition: the EFI one is FAT32 on every machine.
-pub(crate) fn kind_of(vol: &VolumeInfo, fat: bool) -> Option<VolumeKind> {
+/// How goz indexes `vol`, `None` when it does not: a fixed NTFS volume, or an
+/// exFAT or FAT32 one that is `selected`.
+pub(crate) fn kind_of(vol: &VolumeInfo, selected: &Selection) -> Option<VolumeKind> {
     match vol.filesystem.as_str() {
-        _ if !vol.is_fixed => None,
-        "NTFS" => Some(VolumeKind::Ntfs),
-        fs if fat && is_fat(fs) && !vol.mounts.is_empty() => Some(VolumeKind::Walked),
+        "NTFS" if vol.is_fixed => Some(VolumeKind::Ntfs),
+        _ if can_be_walked(vol) && selected.wants(vol) => Some(VolumeKind::Walked),
         _ => None,
     }
+}
+
+/// Whether `vol` is one the user may choose: an exFAT or FAT32 volume that is
+/// mounted. One that is not is a system partition: the EFI one is FAT32 on
+/// every machine.
+pub(crate) fn can_be_walked(vol: &VolumeInfo) -> bool {
+    is_fat(&vol.filesystem) && (vol.is_fixed || vol.is_removable) && !vol.mounts.is_empty()
 }
 
 /// Whether goz reads the filesystem named `fs` folder by folder.
@@ -86,7 +92,7 @@ pub(crate) fn is_fat(fs: &str) -> bool {
 pub(crate) fn scan_all() -> Result<Vec<BootstrappedVolume>> {
     let targets: Vec<VolumeInfo> = list_volumes()?
         .into_iter()
-        .filter(|v| kind_of(v, false).is_some())
+        .filter(|v| kind_of(v, &Selection::default()).is_some())
         .collect();
     if targets.is_empty() {
         bail!("no fixed NTFS volumes found");

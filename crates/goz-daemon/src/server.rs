@@ -480,12 +480,19 @@ async fn handle_connection(
                 // on this thread with no await before it reverts), never the
                 // client process, whose ID can be freed and reused.
                 Ok(Request::SetConfig(change)) => {
-                    use std::os::windows::io::{AsRawHandle, BorrowedHandle};
-                    // SAFETY: `server` is a live pipe instance for the call.
-                    let pipe = unsafe { BorrowedHandle::borrow_raw(server.as_raw_handle()) };
-                    let admin = goz_winfs::pipe_client_is_elevated_admin(pipe).unwrap_or(false);
+                    let admin = is_elevated_admin(server);
                     let mut out = Vec::new();
                     let reply = set_config(config::init(), &change, admin, &volumes.current());
+                    encode_response_frame(&reply, &mut out);
+                    out
+                }
+                // Both ask the disks for what they are, which can block.
+                Ok(req @ (Request::Volumes | Request::ChangeVolume { .. })) => {
+                    let admin = is_elevated_admin(server);
+                    let reply = tokio::task::spawn_blocking(move || fat_volumes_reply(req, admin))
+                        .await
+                        .context("volume request panicked")?;
+                    let mut out = Vec::new();
                     encode_response_frame(&reply, &mut out);
                     out
                 }
@@ -1157,6 +1164,7 @@ fn features(volumes: &VolumeSet) -> Vec<String> {
         feature::CONFIG,
         feature::FAT_VOLUMES,
         feature::SAVED_VOLUMES,
+        feature::CHOOSE_VOLUMES,
         feature::SORT_DATE_CREATED,
         feature::SORT_DATE_ACCESSED,
         feature::SORT_ATTRIBUTES,
@@ -1179,6 +1187,38 @@ fn features(volumes: &VolumeSet) -> Vec<String> {
         }
     }
     list
+}
+
+/// Whether the client whose request `server` read last is an elevated
+/// administrator.
+fn is_elevated_admin(server: &NamedPipeServer) -> bool {
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+    // SAFETY: `server` is a live pipe instance for the call.
+    let pipe = unsafe { BorrowedHandle::borrow_raw(server.as_raw_handle()) };
+    goz_winfs::pipe_client_is_elevated_admin(pipe).unwrap_or(false)
+}
+
+/// Answers `Volumes` and `ChangeVolume`, the second only of an `admin`.
+fn fat_volumes_reply(req: Request, admin: bool) -> Response {
+    if !admin && matches!(req, Request::ChangeVolume { .. }) {
+        return Response::Error {
+            code: ProtoError::Unsupported,
+            message: "needs administrator: changing which volumes gozd indexes needs an \
+                      elevated administrator's token"
+                .into(),
+        };
+    }
+    let store = config::init();
+    match (crate::bootstrap::list_volumes(), req) {
+        (Ok(listed), Request::ChangeVolume { volume, change }) => {
+            crate::fat_volumes::change(store, &volume, change, &listed)
+        }
+        (Ok(listed), _) => crate::fat_volumes::list(store, &listed),
+        (Err(e), _) => Response::Error {
+            code: ProtoError::Internal,
+            message: format!("the volumes were not listed: {e:#}"),
+        },
+    }
 }
 
 /// Answers `SetConfig`: refused unless the client is an elevated
@@ -1209,12 +1249,15 @@ fn set_config(
             if Columns::of_config(&before) != Columns::of_config(&now) {
                 crate::tail::switch_columns_without_tail(volumes);
             }
-            if before.index_fat_volumes != now.index_fat_volumes {
-                crate::supervisor::list_volumes_now();
-            }
-            let saved = |c: &goz_core::proto::IndexConfig| c.index_fat_volumes && c.save_fat_index;
-            if saved(&before) && !saved(&now) {
-                crate::saved_index::store().forget_all();
+            let fat = |c: &goz_core::proto::IndexConfig| {
+                (
+                    c.index_fat_volumes,
+                    c.auto_include_removable_fat_volumes,
+                    c.save_fat_index,
+                )
+            };
+            if fat(&before) != fat(&now) {
+                crate::fat_volumes::follow_selection(store);
             }
             Response::Config(now)
         }
@@ -1298,6 +1341,9 @@ fn handle_request(volumes: &VolumeSet, req: Request) -> Response {
             code: ProtoError::Unsupported,
             message: "needs administrator".into(),
         },
+        Request::Volumes | Request::ChangeVolume { .. } => {
+            unreachable!("answered by fat_volumes_reply")
+        }
         // Queries are streamed directly to binary frames by stream_query_binary
         // and never routed through here.
         Request::Query(_) => unreachable!("Query is handled by stream_query_binary"),
@@ -2742,6 +2788,7 @@ mod tests {
                 "config",
                 "volumes:fat",
                 "volumes:saved",
+                "volumes:choose",
                 "sort:date_created",
                 "sort:date_accessed",
                 "sort:attributes",

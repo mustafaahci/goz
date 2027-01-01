@@ -1,6 +1,6 @@
-//! The text `--status` prints, built from the daemon's reply.
+//! The text `--status` and `--volumes` print, built from the daemon's reply.
 
-use goz_core::proto::{DaemonStatus, MemPair, VolumeStatus};
+use goz_core::proto::{DaemonStatus, FatVolume, MemPair, VolumeChoice, VolumeStatus};
 use std::fmt::Write;
 
 /// The `--status` report: a line per volume, its health notes below it, and
@@ -17,6 +17,35 @@ pub(crate) fn render(s: &DaemonStatus) -> String {
             "  daemon: {:.1} MB private, {:.1} MB working set",
             s.process_private_bytes as f64 / 1e6,
             s.process_working_set as f64 / 1e6,
+        );
+    }
+    out
+}
+
+/// The `--volumes` list: a line per volume.
+pub(crate) fn fat_volumes(volumes: &[FatVolume]) -> String {
+    let mut out = String::new();
+    if volumes.is_empty() {
+        out.push_str("no exFAT or FAT32 volumes\n");
+    }
+    for v in volumes {
+        let mount = v.mounts.first().map_or("-", String::as_str);
+        let kind = if v.removable { "removable" } else { "fixed" };
+        let indexed = match (v.indexed, v.attached) {
+            (true, true) => "indexed",
+            (true, false) => "indexed once it is attached",
+            (false, _) => "not indexed",
+        };
+        let why = match v.choice {
+            VolumeChoice::Auto => "",
+            VolumeChoice::Include => " (included)",
+            VolumeChoice::Exclude => " (excluded)",
+        };
+        let (high, low) = (v.serial >> 16, v.serial & 0xFFFF);
+        let _ = writeln!(
+            out,
+            "{mount:<8} {:<5}  {kind:<9}  {high:04X}-{low:04X}  {indexed}{why}  {}",
+            v.filesystem, v.label
         );
     }
     out
@@ -207,6 +236,31 @@ mod tests {
 
     const ORPHANS: &str = "           orphans: entries without a full path (a parent never arrived, or its folder was removed first) sit under lost+found; queries pay a presentability walk\n";
     const CYCLE: &str = "           parent cycle: entries without a full path (a record read while folders moved, or a missed one) sit in a loop of folders until a journal record breaks it; queries pay a presentability walk\n";
+
+    #[test]
+    fn fat_volumes_are_listed_a_line_each() {
+        let disk = FatVolume {
+            serial: 0x1A2B_003C,
+            filesystem: "exFAT".into(),
+            label: "Photos".into(),
+            mounts: vec![r"X:\".into()],
+            attached: true,
+            indexed: true,
+            ..FatVolume::default()
+        };
+        let card = FatVolume {
+            mounts: Vec::new(),
+            removable: true,
+            attached: false,
+            choice: VolumeChoice::Include,
+            ..disk.clone()
+        };
+        assert_eq!(
+            fat_volumes(&[disk, card]),
+            "X:\\      exFAT  fixed      1A2B-003C  indexed  Photos\n\
+             -        exFAT  removable  1A2B-003C  indexed once it is attached (included)  Photos\n"
+        );
+    }
 
     /// A healthy volume is one line, as it was before the report moved here.
     #[test]

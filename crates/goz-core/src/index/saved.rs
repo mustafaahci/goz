@@ -55,6 +55,7 @@ const NAME_BYTES_AT_MOST: usize = 255 * 3;
 pub struct SavedHeader {
     pub volume: VolumeIdentity,
     pub label: String,
+    pub removable: bool,
     /// Where it was mounted last.
     pub mounts: Vec<String>,
     /// The folders indexed, as paths from the root; empty for all.
