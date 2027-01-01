@@ -68,6 +68,8 @@ pub(crate) struct Place {
 /// A saved index, by its header.
 pub(crate) struct Saved {
     pub volume: VolumeInfo,
+    /// The folders indexed; empty for all.
+    pub only: Vec<String>,
     /// A FILETIME.
     pub saved_ft: i64,
     pub place: Place,
@@ -142,6 +144,7 @@ impl Store {
                     saved_ft: header.saved_ft,
                     place: self.place(volume.clone(), header.volume.total_bytes)?,
                     volume,
+                    only: header.only,
                 })
             })
             .collect()
@@ -268,12 +271,13 @@ impl Place {
         }
     }
 
-    /// Loads the file, which `_file` locks; `None` when there is none to use,
-    /// or `go_on` says to stop. A file that is no good is deleted.
+    /// Loads the file, which `_file` locks, if it is of the folders `only`;
+    /// `None` when there is none to use, or `go_on` says to stop. A file that is no good is deleted.
     pub(crate) fn load(
         &self,
         _file: &MutexGuard<'_, ()>,
         build: u16,
+        only: &[String],
         want: Columns,
         go_on: impl FnMut() -> bool,
     ) -> Option<Loaded> {
@@ -290,7 +294,7 @@ impl Place {
             }
         };
         let began = Instant::now();
-        match self.read(file, build, want, go_on) {
+        match self.read(file, build, only, want, go_on) {
             Ok(loaded) => {
                 tracing::info!(
                     file = %path.display(),
@@ -316,6 +320,7 @@ impl Place {
         &self,
         file: File,
         build: u16,
+        only: &[String],
         want: Columns,
         go_on: impl FnMut() -> bool,
     ) -> Result<Loaded, SavedError> {
@@ -326,6 +331,9 @@ impl Place {
         let header = reader.header().clone();
         if header.volume != self.identity {
             return Err(SavedError::Damaged("it is of another volume"));
+        }
+        if header.only != only {
+            return Err(SavedError::Damaged("it is of other folders"));
         }
         let (index, next_id) = reader.load(build, want, Limits::default(), go_on)?;
         Ok(Loaded {
@@ -359,6 +367,7 @@ impl Place {
             label: state.label.clone(),
             removable: state.is_removable,
             mounts: state.mounts.clone(),
+            only: state.only.clone(),
             saved_ft,
             scanned_ft: state.walk.lock().scanned_ft.unwrap_or_default(),
             ..SavedHeader::default()

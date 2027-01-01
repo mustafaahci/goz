@@ -367,10 +367,14 @@ pub enum VolumeChoice {
 }
 
 /// What a [`Request::ChangeVolume`] does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolumeChange {
+    /// Index it, or not; `Include` takes all of it.
     Choose(VolumeChoice),
+    /// Index only these folders of it, and what they hold: full paths or paths
+    /// from its root. None for all of it.
+    Only(Vec<String>),
     /// Read every folder again, now and at normal priority.
     Rescan,
     /// Stop the read of every folder until [`Self::Resume`], or a start of
@@ -397,6 +401,8 @@ pub struct FatVolume {
     pub removable: bool,
     pub attached: bool,
     pub choice: VolumeChoice,
+    /// The folders it is indexed for, as paths from its root; empty for all.
+    pub only: Vec<String>,
     /// Whether it is indexed while it is attached.
     pub indexed: bool,
     /// When its index was saved, a FILETIME; `None` when it is not.

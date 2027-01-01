@@ -42,7 +42,7 @@ use goz_core::index::{
 };
 use goz_core::notify::{self, Action, Change};
 use goz_core::proto::IndexConfig;
-use goz_core::treesync::{Listing, Timing, TreeSync};
+use goz_core::treesync::{Listing, Only, Timing, TreeSync};
 use goz_core::types::VolumePhase;
 use goz_core::wtf8;
 use goz_winfs::{DirList, DirWatch, ListRead, WatchRead};
@@ -190,6 +190,7 @@ fn run(
             &"its serial number differs",
         );
     }
+    let only = Only::new(&state.only);
     let mut tail = WalkTail {
         state,
         root: root.encode_utf16().collect(),
@@ -197,7 +198,7 @@ fn run(
         pulse,
         clock: Instant::now(),
         watch,
-        sync: TreeSync::new(build, TIMING, 0),
+        sync: TreeSync::new(build, TIMING, 0).only(only.clone()),
         losses: LossPolicy::default(),
         reading_all: None,
         pace: None,
@@ -214,7 +215,7 @@ fn run(
     };
     if next_id != 0 {
         tail.reading_all = Some(Instant::now());
-        tail.sync = TreeSync::resume(&state.index.read(), build, next_id, TIMING, 0);
+        tail.sync = TreeSync::resume(&state.index.read(), build, next_id, TIMING, 0).only(only);
     } else {
         match tail.build(columns()) {
             Ok(true) => {}
@@ -248,7 +249,7 @@ pub(crate) fn load(
     columns: Columns,
     go_on: impl FnMut() -> bool,
 ) -> Option<Loaded> {
-    let mut loaded = place.load(file, build, columns, go_on)?;
+    let mut loaded = place.load(file, build, &state.only, columns, go_on)?;
     let index = &mut loaded.index;
     // No file has it, and no listing ever gives it: it counts from now.
     if columns.contains(Column::RecentChange) {
@@ -1344,6 +1345,68 @@ mod tests {
         v.settle();
         assert_eq!(v.saved_files().len(), 1);
         assert_eq!(v.state.walk.lock().of_folders, 0);
+    }
+
+    /// With some folders chosen nothing else is indexed or saved, and what was
+    /// saved for other folders is not used.
+    #[test]
+    fn only_the_chosen_folders_are_followed_and_saved() {
+        let mut v = Volume::new();
+        fs::create_dir(v.dir.join("private")).unwrap();
+        fs::write(v.dir.join("private").join("secret.txt"), "x").unwrap();
+        v.start(|| Columns::NONE);
+        v.settle();
+        v.restart();
+        let holds_secret = |v: &Volume| {
+            let file = fs::read(&v.saved_files()[0]).unwrap();
+            file.windows(6).any(|w| w == b"secret")
+        };
+        assert!(holds_secret(&v));
+
+        let wait_for = |v: &Volume, want: &[&str]| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while v.phase() != VolumePhase::Live || !v.indexed().keys().eq(want) {
+                let now = v.indexed();
+                assert!(Instant::now() < deadline, "{want:?}, not {now:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let chosen = |v: &Volume| {
+            let found = Arc::into_inner(Volume::found(&v.state.guid)).unwrap();
+            Arc::new(VolumeState {
+                only: vec![r"DOCS\deep".into()],
+                ..found
+            })
+        };
+        let all = [
+            "docs",
+            r"docs\deep",
+            r"docs\deep\inner.txt",
+            r"docs\deep\secret.txt",
+        ];
+        v.state = chosen(&v);
+        v.start(|| Columns::NONE);
+        wait_for(&v, &all[..3]);
+        let from = v.dir.join("private").join("secret.txt");
+        let to = v.dir.join("docs").join("deep").join("secret.txt");
+        fs::rename(&from, &to).unwrap();
+        wait_for(&v, &all);
+        fs::rename(&to, &from).unwrap();
+        wait_for(&v, &all[..3]);
+        v.restart();
+        assert!(!holds_secret(&v));
+
+        // Another choice of folders has the file deleted.
+        for (state, used) in [
+            (chosen(&v), true),
+            (Volume::found(&v.state.guid), false),
+            (chosen(&v), false),
+        ] {
+            let place = place_of(&state, &state.guid, &v.store).unwrap().unwrap();
+            let file = place.lock(|| true).unwrap();
+            let loaded = load(&place, &file, &state, 1, Columns::NONE, || true);
+            assert_eq!(loaded.is_some(), used);
+        }
     }
 
     /// Nothing is written for a volume that did not change, and a file that is

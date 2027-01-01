@@ -229,6 +229,8 @@ struct Run {
     index: VolumeIndex,
     sync: TreeSync,
     now: u64,
+    /// The folders chosen; none for all.
+    only: Vec<String>,
 }
 
 impl Run {
@@ -238,7 +240,30 @@ impl Run {
             index: VolumeIndex::new(WALK_ROOT_FRN, FrnMap::sparse()),
             sync: TreeSync::new(1, TIMING, 0),
             now: 0,
+            only: Vec::new(),
         }
+    }
+
+    fn choose(&mut self, only: &[&str]) {
+        self.only = only.iter().map(|&s| s.to_owned()).collect();
+        self.sync = TreeSync::new(1, TIMING, 0).only(Only::new(&self.only));
+    }
+
+    /// What of the filesystem is to be indexed.
+    fn chosen(&self) -> BTreeMap<String, Option<u64>> {
+        let below = |path: &str, top: &str| {
+            let (path, top) = (path.to_ascii_lowercase(), top.to_ascii_lowercase());
+            path == top || path.starts_with(&format!("{top}\\"))
+        };
+        let is_dir = |top: &str| self.fs.at(top).is_some_and(|n| self.fs.nodes[n].dir);
+        let mut tree = self.fs.tree();
+        tree.retain(|path, size| {
+            self.only.is_empty()
+                || self.only.iter().any(|top| {
+                    (below(path, top) && is_dir(top)) || (size.is_none() && below(top, path))
+                })
+        });
+        tree
     }
 
     /// Reads every change, `batch` to a buffer.
@@ -317,7 +342,7 @@ impl Run {
     }
 
     fn check(&self) {
-        assert_eq!(self.tree(), self.fs.tree());
+        assert_eq!(self.tree(), self.chosen());
         assert!(!self.index.has_orphans());
         assert!(self.index.dir_index_matches_rebuild());
         assert!(self.index.child_chains_match_rebuild());
@@ -684,6 +709,61 @@ fn a_paused_full_read_still_follows_changes() {
     r.check();
 }
 
+/// A folder renamed into the choice is read whole, one renamed out of it goes,
+/// and changes elsewhere have nothing read.
+#[test]
+fn only_the_chosen_folders_are_indexed() {
+    for style in STYLES {
+        let mut r = Run::new(style);
+        r.choose(&["Photos", "docs\\work"]);
+        let junk = r.fs.create(0, "junk", true).unwrap();
+        let old = r.fs.create(junk, "old", true).unwrap();
+        r.fs.create(old, "a.txt", false);
+        r.settle();
+        r.check();
+        assert!(r.tree().is_empty());
+
+        r.fs.rename(junk, 0, "PHOTOS");
+        let docs = r.fs.create(0, "docs", true).unwrap();
+        r.fs.create(docs, "not this", false);
+        let work = r.fs.create(docs, "work", true).unwrap();
+        r.fs.create(work, "b.txt", false);
+        r.settle();
+        r.check();
+        assert_eq!(r.tree().len(), 6);
+
+        let lists = r.fs.lists;
+        let note = r.fs.create(docs, "nor this", false).unwrap();
+        r.fs.write(note);
+        r.settle();
+        assert_eq!(r.fs.lists, lists, "{style:?}");
+
+        r.fs.rename(docs, junk, "docs");
+        r.settle();
+        r.check();
+        assert!(r.tree().contains_key("PHOTOS\\docs\\not this"));
+        r.fs.rename(junk, 0, "junk");
+        r.settle();
+        r.check();
+        assert!(r.tree().is_empty());
+    }
+}
+
+/// A chosen folder named by its short name in a change is followed.
+#[test]
+fn a_short_name_outside_the_choice_is_asked_for() {
+    let mut r = Run::new(Style::Fat);
+    r.choose(&["Long folder name"]);
+    r.settle();
+    let change = |path: &str| Change {
+        action: Action::Modified,
+        path: path.as_bytes().to_vec(),
+    };
+    let changes = [change("LONGFO~1\\a.txt"), change("other\\a.txt")];
+    r.sync.on_changes(&mut r.index, &changes, r.now);
+    assert_eq!(r.sync.take_short_names(), [changes[0].path.clone()]);
+}
+
 /// The first read counts what it finds, a later one knows how many there are;
 /// a folder found, or gone, on the way changes neither end of it.
 #[test]
@@ -833,8 +913,10 @@ proptest! {
         pairs in any::<bool>(),
         folder_sizes in any::<bool>(),
         seed in any::<u64>(),
+        only in prop::sample::subsequence(vec!["a", "b\\c", "A\\é\\b", "e\\a", "c\\a\\b"], 0..4),
     ) {
         let mut r = Run::new(if pairs { Style::Pairs } else { Style::Fat });
+        r.choose(&only);
         if folder_sizes {
             r.index.set_folder_sizes(true);
         }

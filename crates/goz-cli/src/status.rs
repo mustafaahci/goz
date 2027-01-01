@@ -48,6 +48,9 @@ pub(crate) fn fat_volumes(volumes: &[FatVolume]) -> String {
             "{mount:<8} {:<5}  {kind:<9}  {high:04X}-{low:04X}  {indexed}{why}  {}",
             v.filesystem, v.label
         );
+        for folder in &v.only {
+            let _ = writeln!(out, "           only {folder}");
+        }
     }
     out
 }
@@ -254,12 +257,14 @@ mod tests {
             removable: true,
             attached: false,
             choice: VolumeChoice::Include,
+            only: vec![r"DCIM\2026".into()],
             ..disk.clone()
         };
         assert_eq!(
             fat_volumes(&[disk, card]),
             "X:\\      exFAT  fixed      1A2B-003C  indexed  Photos\n\
-             -        exFAT  removable  1A2B-003C  indexed once it is attached (included)  Photos\n"
+             -        exFAT  removable  1A2B-003C  indexed once it is attached (included)  Photos\n           \
+             only DCIM\\2026\n"
         );
     }
 

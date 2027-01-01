@@ -65,6 +65,7 @@ impl FatVolumes<'_> {
                 removable: v.is_removable,
                 attached,
                 choice: selected.choice(&v),
+                only: selected.only(&v).to_vec(),
                 indexed: selected.wants(&v),
                 saved_ft,
             };
@@ -89,10 +90,14 @@ impl FatVolumes<'_> {
             .find(|v| v.kind == VolumeKind::Walked && same(&v.as_found(), &vol));
         tracing::info!(volume = %vol.guid_path, ?change, "volume changed");
         match (change, state) {
-            (VolumeChange::Choose(choice), _) => self.choose(&vol, choice)?,
+            (VolumeChange::Choose(choice), _) => self.choose(&vol, choice, Vec::new())?,
+            (VolumeChange::Only(folders), _) => {
+                let only = folders_of(&vol, &folders)?;
+                self.choose(&vol, VolumeChoice::Include, only)?;
+            }
             (VolumeChange::Forget, state) => {
                 if !shown.attached {
-                    self.choose(&vol, VolumeChoice::Auto)?;
+                    self.choose(&vol, VolumeChoice::Auto, Vec::new())?;
                 }
                 self.store.forget_unless(|v| !same(v, &vol));
                 crate::supervisor::list_volumes_now();
@@ -114,8 +119,13 @@ impl FatVolumes<'_> {
         Ok(())
     }
 
-    fn choose(&self, vol: &VolumeInfo, choice: VolumeChoice) -> Result<(), Refusal> {
-        let chosen = self.config.choose(vol, choice);
+    fn choose(
+        &self,
+        vol: &VolumeInfo,
+        choice: VolumeChoice,
+        only: Vec<String>,
+    ) -> Result<(), Refusal> {
+        let chosen = self.config.choose(vol, choice, only);
         chosen.map_err(|e| (ProtoError::Internal, e))?;
         follow_selection(self.config, self.store);
         Ok(())
@@ -129,6 +139,42 @@ pub(crate) fn follow_selection(config: &ConfigStore, store: &Store) {
     let selected = config.selection();
     let saved = config.get().save_fat_index;
     store.forget_unless(|vol| saved && selected.wants(vol));
+}
+
+/// `given` as paths from the root of `vol`, each once; none when its root is
+/// among them.
+fn folders_of(vol: &VolumeInfo, given: &[String]) -> Result<Vec<String>, Refusal> {
+    let mut folders = Vec::new();
+    for path in given {
+        let plain = path.replace('/', r"\");
+        let roots = vol.mounts.iter().chain([&vol.guid_path]);
+        let below = roots
+            .filter_map(|root| {
+                let root = root.trim_end_matches('\\');
+                let (start, rest) = plain.split_at_checked(root.len())?;
+                let is =
+                    start.eq_ignore_ascii_case(root) && (rest.is_empty() || rest.starts_with('\\'));
+                is.then_some(rest)
+            })
+            .next()
+            .unwrap_or(&plain);
+        let folder = below.trim_matches('\\');
+        if folder.is_empty() {
+            return Ok(Vec::new());
+        }
+        let is_name = |name: &str| {
+            !matches!(name, "" | "." | "..")
+                && !name.contains(|c: char| c.is_control() || r#":*?"<>|"#.contains(c))
+        };
+        if !folder.split('\\').all(is_name) {
+            let message = format!("{path} is not a folder of this volume");
+            return Err((ProtoError::BadQuery, message));
+        }
+        folders.push(folder.to_owned());
+    }
+    folders.sort();
+    folders.dedup();
+    Ok(folders)
 }
 
 /// The one volume called `name`: a mount, a GUID path, a label, or the serial
@@ -236,6 +282,40 @@ mod tests {
         );
     }
 
+    /// Folders are taken by their full path or from the volume's root.
+    #[test]
+    fn only_some_folders_are_chosen() {
+        let config = ConfigStore::load(None);
+        let store = Store::new(None, || true);
+        let disks = [volume(7, "exFAT", r"X:\", false)];
+        let all = FatVolumes {
+            config: &config,
+            store: &store,
+            indexed: &VolumeSet::default(),
+            listed: &disks,
+        };
+        let only = |folders: &[&str]| {
+            let folders = folders.iter().map(|&f| f.to_owned()).collect();
+            all.change("X:", VolumeChange::Only(folders))
+        };
+        for (given, want) in [
+            (&[r"x:\b\", "a/c", r"\b"][..], &[r"a\c", "b"][..]),
+            (&[r"\\?\Volume{X:\}\b"], &["b"]),
+            (&["b", r"X:\"], &[]),
+        ] {
+            let volume = &shown(only(given))[0];
+            assert!(volume.indexed);
+            assert_eq!(volume.only, want);
+        }
+        only(&["b"]);
+        for bad in [r"Y:\b", r"a\..\b", r"a\\b", "a*", r"\\server\x:y"] {
+            assert!(matches!(only(&[bad]), Response::Error { .. }), "{bad}");
+        }
+        assert_eq!(shown(all.list())[0].only, ["b"]);
+        all.change("X:", VolumeChange::Choose(VolumeChoice::Include));
+        assert!(shown(all.list())[0].only.is_empty());
+    }
+
     /// Only a volume that is indexed can be read again, or its reading stopped.
     #[test]
     fn an_indexed_volume_is_rescanned_and_paused() {
@@ -264,10 +344,10 @@ mod tests {
             (VolumeChange::Rescan, (true, false)),
             (VolumeChange::Forget, (true, false)),
         ] {
-            shown(all.change("X:", change));
+            shown(all.change("X:", change.clone()));
             assert_eq!(flags(), want, "{change:?}");
             if change != VolumeChange::Forget {
-                let reply = all.change("Y:", change);
+                let reply = all.change("Y:", change.clone());
                 assert!(matches!(reply, Response::Error { .. }), "{change:?}");
             }
         }

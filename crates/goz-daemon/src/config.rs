@@ -41,6 +41,8 @@ pub(crate) struct Chosen {
     pub label: String,
     pub removable: bool,
     pub include: bool,
+    /// The folders to index, as paths from the root; empty for all.
+    pub only: Vec<String>,
 }
 
 impl Chosen {
@@ -79,6 +81,17 @@ impl Selection {
             Some(c) if c.include => VolumeChoice::Include,
             Some(_) => VolumeChoice::Exclude,
         }
+    }
+
+    /// The folders of `vol` to index; none for all.
+    pub(crate) fn only(&self, vol: &VolumeInfo) -> &[String] {
+        let chosen = self.chosen.iter().find(|c| c.is(vol));
+        chosen.map_or(&[], |c| &c.only)
+    }
+
+    /// Whether `vol`, indexed for the folders `only`, is as it is wanted.
+    pub(crate) fn keeps(&self, vol: &VolumeInfo, only: &[String]) -> bool {
+        self.wants(vol) && self.only(vol) == only
     }
 
     pub(crate) fn wants(&self, vol: &VolumeInfo) -> bool {
@@ -126,8 +139,14 @@ impl ConfigStore {
             .map(|options| options.config)
     }
 
-    /// Chooses `vol` or leaves it to the options again, as [`Self::set`].
-    pub(crate) fn choose(&self, vol: &VolumeInfo, choice: VolumeChoice) -> Result<(), String> {
+    /// Chooses `vol`, all of it or the folders `only`, or leaves it to the
+    /// options again, as [`Self::set`].
+    pub(crate) fn choose(
+        &self,
+        vol: &VolumeInfo,
+        choice: VolumeChoice,
+        only: Vec<String>,
+    ) -> Result<(), String> {
         self.change(|options| {
             options.chosen.retain(|c| !c.is(vol));
             if choice != VolumeChoice::Auto {
@@ -138,6 +157,7 @@ impl ConfigStore {
                     label: vol.label.clone(),
                     removable: vol.is_removable,
                     include: choice == VolumeChoice::Include,
+                    only,
                 });
             }
         })
@@ -301,7 +321,9 @@ mod tests {
         let store = ConfigStore::load(Some(path.clone()));
         let wants = |store: &ConfigStore| [&disk, &card].map(|v| store.selection().wants(v));
         assert_eq!(wants(&store), [false, false]);
-        store.choose(&card, VolumeChoice::Include).expect("written");
+        store
+            .choose(&card, VolumeChoice::Include, vec!["a = b".into()])
+            .expect("written");
         assert_eq!(wants(&store), [false, true]);
         let on = ConfigChange {
             index_fat_volumes: Some(true),
@@ -309,15 +331,21 @@ mod tests {
             ..ConfigChange::default()
         };
         store.set(&on).expect("written");
-        store.choose(&disk, VolumeChoice::Exclude).expect("written");
+        store
+            .choose(&disk, VolumeChoice::Exclude, Vec::new())
+            .expect("written");
         assert_eq!(wants(&store), [false, true]);
 
         let again = ConfigStore::load(Some(path));
         assert_eq!(again.selection().chosen, store.selection().chosen);
+        assert!(again.selection().keeps(&card, &["a = b".into()]));
+        assert!(!again.selection().keeps(&card, &[]));
         assert_eq!(again.get(), store.get());
         assert_eq!(again.get().fat_rescan_hours, 24);
         for vol in [&disk, &card] {
-            again.choose(vol, VolumeChoice::Auto).expect("written");
+            again
+                .choose(vol, VolumeChoice::Auto, Vec::new())
+                .expect("written");
         }
         assert_eq!(wants(&again), [true, false]);
         assert!(again.selection().chosen.is_empty());

@@ -35,7 +35,7 @@ pub(crate) fn refresh(
     let attached = registry.current();
     let wanted: Vec<Saved> = saved
         .into_iter()
-        .filter(|s| selected.wants(&s.volume))
+        .filter(|s| selected.keeps(&s.volume, &s.only))
         .filter(|s| !attached.iter().any(|v| same(&v.as_found(), &s.volume)))
         .collect();
     let is = |v: &VolumeState, s: &Saved| {
@@ -56,7 +56,10 @@ pub(crate) fn refresh(
 }
 
 fn load(saved: &Saved, mut go_on: impl FnMut() -> bool) -> Option<VolumeState> {
-    let state = VolumeState::found_walked(&saved.volume);
+    let state = VolumeState {
+        only: saved.only.clone(),
+        ..VolumeState::found_walked(&saved.volume)
+    };
     let file = saved.place.lock(&mut go_on)?;
     let columns = crate::config::wanted_columns();
     let loaded = crate::walk_tail::load(&saved.place, &file, &state, 1, columns, go_on)?;

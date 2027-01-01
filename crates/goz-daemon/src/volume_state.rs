@@ -72,6 +72,9 @@ pub(crate) struct VolumeState {
     pub detached: bool,
     /// A walked volume on a stick or a card.
     pub is_removable: bool,
+    /// The folders of a walked volume that are indexed, as paths from its
+    /// root; empty for all.
+    pub only: Vec<String>,
     /// Builds of a walked volume's index so far: what sets the ids of one
     /// apart from those of the next.
     pub walks: AtomicU16,
@@ -156,6 +159,7 @@ impl VolumeState {
             label: String::new(),
             is_removable: false,
             detached: false,
+            only: Vec::new(),
             walks: AtomicU16::new(0),
             walk: Mutex::new(WalkInfo::default()),
             walk_next_id: AtomicU64::new(0),
@@ -189,6 +193,7 @@ impl VolumeState {
         };
         Self {
             detached: true,
+            only: loaded.header.only,
             index: RwLock::new(loaded.index),
             phase: RwLock::new(VolumePhase::Offline),
             indexed: AtomicBool::new(true),

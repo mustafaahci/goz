@@ -31,7 +31,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::fold::fold_exact;
+use crate::fold::same_ignoring_case;
 use crate::index::volume::walked_frn;
 use crate::index::{ListedEntry, ListingOutcome, Resolved, VolumeIndex, WALK_ROOT_FRN};
 use crate::notify::{Action, Change};
@@ -68,6 +68,55 @@ pub enum Listing {
     /// It could not be read. It is tried again, and the volume is not in sync
     /// until it is read.
     Failed,
+}
+
+/// Which folders of a volume are indexed.
+///
+/// A folder above a chosen one is indexed too, as the way to it, with nothing
+/// else it holds.
+#[derive(Clone, Debug, Default)]
+pub struct Only(Vec<Vec<u8>>);
+
+/// Where a path is, as [`Only`] sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// A chosen folder, or below one.
+    Inside,
+    OnTheWay,
+    Outside,
+}
+
+impl Only {
+    /// `folders` as paths from the volume's root; none for all of it.
+    pub fn new(folders: &[String]) -> Self {
+        Self(folders.iter().map(|f| f.as_bytes().to_vec()).collect())
+    }
+
+    fn part(&self, path: &[u8]) -> Part {
+        if self.0.is_empty() || self.0.iter().any(|top| is_at_or_below(path, top)) {
+            Part::Inside
+        } else if path.is_empty() || self.0.iter().any(|top| is_at_or_below(top, path)) {
+            Part::OnTheWay
+        } else {
+            Part::Outside
+        }
+    }
+
+    /// Leaves of what the folder at `path` holds the part that is indexed.
+    fn retain(&self, path: &[u8], entries: &mut Vec<ListedEntry>) {
+        if self.part(path) == Part::Inside {
+            return;
+        }
+        let mut child = path.to_vec();
+        entries.retain(|e| {
+            child.truncate(path.len());
+            if !path.is_empty() {
+                child.push(b'\\');
+            }
+            child.extend_from_slice(&e.name);
+            e.is_dir() && self.part(&child) != Part::Outside
+        });
+    }
 }
 
 /// How many changed folders are read before one of the read of every folder:
@@ -132,6 +181,7 @@ impl Waiting {
 /// See the [module documentation](self).
 pub struct TreeSync {
     timing: Timing,
+    only: Only,
     /// The high 16 bits of every id minted, so an id of one build is never
     /// one of the build before it.
     build: u16,
@@ -160,6 +210,7 @@ impl TreeSync {
     pub fn new(build: u16, timing: Timing, now: u64) -> Self {
         Self {
             timing,
+            only: Only::default(),
             build,
             next_id: WALK_ROOT_FRN.0 + 1,
             waiting: Waiting::default(),
@@ -184,6 +235,13 @@ impl TreeSync {
         };
         sync.resync(index, now);
         sync
+    }
+
+    /// Indexes only these folders. An index gone on with holds no others.
+    #[must_use]
+    pub fn only(mut self, folders: Only) -> Self {
+        self.only = folders;
+        self
     }
 
     /// The next id's low 48 bits, for [`Self::resume`]. The index takes these
@@ -227,8 +285,10 @@ impl TreeSync {
             self.settle_rename(index, now);
             match change.action {
                 Action::Modified => {
-                    let (dir, _) = split(&change.path);
-                    self.mark_path(index, dir, &change.path, now);
+                    if self.is_indexed(&change.path) {
+                        let (dir, _) = split(&change.path);
+                        self.mark_path(index, dir, &change.path, now);
+                    }
                 }
                 Action::RenamedOld => {
                     self.renamed_old = Some((change.path.clone(), now));
@@ -329,7 +389,8 @@ impl TreeSync {
             return ListingOutcome::default();
         }
         match (listing, index.parent_frn(reading.folder)) {
-            (Listing::Entries(entries), _) => {
+            (Listing::Entries(mut entries), _) => {
+                self.only.retain(&reading.path, &mut entries);
                 self.failed_in_a_row = 0;
                 self.unread.remove(&reading.folder);
                 let (build, next_id) = (self.build, &mut self.next_id);
@@ -429,7 +490,24 @@ impl TreeSync {
         core::mem::take(&mut self.short_names)
     }
 
+    /// Whether a change at `path` can matter. One through a short name may be
+    /// of a chosen folder: it is left for when its long name is known.
+    fn is_indexed(&mut self, path: &[u8]) -> bool {
+        let indexed = self.only.part(path) != Part::Outside;
+        if !indexed && path.split(|&b| b == b'\\').any(is_short_name) {
+            self.short_names.push(path.to_vec());
+        }
+        indexed
+    }
+
     fn renamed(&mut self, index: &mut VolumeIndex, old: &[u8], new: &[u8], now: u64) {
+        // Only what is indexed whole at both ends moves with all it holds.
+        let whole = [old, new].map(|p| self.only.part(p)) == [Part::Inside; 2];
+        if !whole && !same_ignoring_case(old, new) {
+            self.replaced(index, old, now);
+            self.replaced(index, new, now);
+            return;
+        }
         let (old_dir, old_name) = split(old);
         let (new_dir, new_name) = split(new);
         let known = match (index.resolve_folder(old_dir), index.resolve_folder(new_dir)) {
@@ -471,6 +549,9 @@ impl TreeSync {
     /// holds, gives no notification for what is below it, and a listing of
     /// its parent alone would show nothing changed.
     fn replaced(&mut self, index: &mut VolumeIndex, path: &[u8], now: u64) {
+        if !self.is_indexed(path) {
+            return;
+        }
         self.path_changed(path);
         let (dir, name) = split(path);
         if let Resolved::Found(parent) = index.resolve_folder(dir) {
@@ -546,11 +627,8 @@ fn split(path: &[u8]) -> (&[u8], &[u8]) {
 /// Whether `path` is `top` or below it, ignoring case.
 fn is_at_or_below(path: &[u8], top: &[u8]) -> bool {
     let mut parts = path.split(|&b| b == b'\\');
-    top.split(|&b| b == b'\\').all(|t| {
-        parts
-            .next()
-            .is_some_and(|p| p == t || fold_exact(p) == fold_exact(t))
-    })
+    top.split(|&b| b == b'\\')
+        .all(|t| parts.next().is_some_and(|p| same_ignoring_case(p, t)))
 }
 
 /// Whether `name` has the shape of a generated 8.3 name: `ALONGF~1.TXT`.

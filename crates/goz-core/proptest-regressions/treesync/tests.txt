@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 76180515cfee4904183713b0979f9ecda298c311d30f7eca818464ddbf72691e # shrinks to before = [Create(0, 0, false), Rename(0, 0, 0), Create(0, 1, true), Create(0, 2, false)], turns = [([], [], [Delete(7480047212819205512)], 1, 20, false, false), ([], [Create(15152565794456444965, 6, true)], [], 1, 0, false, false), ([Delete(342149975568732324)], [], [], 1, 0, false, false), ([Create(7738328098203611028, 0, true), Create(3963233460924078721, 0, false)], [], [], 1, 0, false, false), ([Replace(1754962905812482399, false, Some(1631489490767160928))], [], [], 1, 0, false, false), ([], [], [], 1, 20, false, false), ([Create(3507540047234713623, 1, true)], [Replace(275190709316918670, true, None)], [Delete(1153360596622692355)], 1, 0, false, false), ([], [], [Create(73675077934293410, 0, true)], 1, 0, false, false), ([], [], [Create(10035638670389683418, 1, true)], 1, 0, false, false), ([], [], [], 1, 0, false, false), ([], [], [], 1, 0, false, false), ([], [], [], 1, 0, false, false)], pairs = false, folder_sizes = false, seed = 0, only = ["A\\é\\b"]

@@ -590,7 +590,17 @@ impl Fleet {
         let current = self.volumes.current();
         let indexed: Vec<_> = current.iter().map(|v| v.as_found()).collect();
         let selected = (self.selection)();
-        let changes = diff_volumes(&indexed, listed, &selected);
+        let mut changes = diff_volumes(&indexed, listed, &selected);
+        // Other folders of it are another index, begun anew.
+        for (vol, state) in indexed.iter().zip(current.iter()) {
+            let guid = vol.guid_path.as_str();
+            if state.kind == VolumeKind::Walked
+                && !selected.keeps(vol, &state.only)
+                && !changes.gone.contains(&guid)
+            {
+                changes.gone.push(guid);
+            }
+        }
         let let_go = !changes.gone.is_empty();
         // Once shutdown has begun, stop_all stops every tail, so a volume left
         // waits for it, and a volume found now would only be stopped.
@@ -614,7 +624,10 @@ impl Fleet {
             let (guid, mounts) = (vol.guid_path.clone(), vol.mounts.clone());
             let state = Arc::new(match kind {
                 VolumeKind::Ntfs => VolumeState::found(guid, mounts),
-                VolumeKind::Walked => VolumeState::found_walked(vol),
+                VolumeKind::Walked => VolumeState {
+                    only: selected.only(vol).to_vec(),
+                    ..VolumeState::found_walked(vol)
+                },
             });
             tracing::info!(
                 volume = %state.mount_prefix(),
@@ -656,10 +669,10 @@ impl Fleet {
     }
 
     /// Deletes what is saved of the volumes let go of that are not `selected`
-    /// any more.
+    /// any more, or for other folders.
     fn forget_let_go(&mut self, selected: &Selection) {
         self.let_go.retain(|state| {
-            let wanted = selected.wants(&state.as_found());
+            let wanted = selected.keeps(&state.as_found(), &state.only);
             if !wanted && let Some(place) = &*state.saved.lock() {
                 place.forget();
             }
@@ -1531,6 +1544,7 @@ fn cancel_stuck_io(tail: &TailHandle, stalled_secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Chosen;
 
     /// A day awake, in [`awake_secs`].
     const NOW: u64 = 86_400;
@@ -1678,6 +1692,25 @@ mod tests {
         );
         fleet.reconcile(&now, Instant::now());
         assert_eq!(indexed(&volumes), [C, D, PLUGGED]);
+
+        // Chosen for some folders, it is indexed anew, once.
+        fleet.selection = || Selection {
+            fixed: true,
+            chosen: vec![Chosen {
+                guid: D.into(),
+                filesystem: "exFAT".into(),
+                include: true,
+                only: vec!["Photos".into()],
+                ..Chosen::default()
+            }],
+            ..Selection::default()
+        };
+        let plugged = found(PLUGGED);
+        fleet.reconcile(&now, Instant::now());
+        let d = found(D);
+        assert_eq!(d.only, ["Photos"]);
+        fleet.reconcile(&now, Instant::now());
+        assert!(Arc::ptr_eq(&d, &found(D)) && Arc::ptr_eq(&plugged, &found(PLUGGED)));
 
         fleet.selection = Selection::default;
         fleet.reconcile(&now, Instant::now());

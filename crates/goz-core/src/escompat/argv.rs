@@ -431,7 +431,8 @@ pub(super) enum SwitchAction {
     /// Native `--config`: consume `get`, or `set` and every later token as
     /// `KEY=0|1`.
     Config,
-    /// Native `--volumes`: consume `list`, or a change and the volume's name.
+    /// Native `--volumes`: consume `list`, or a change and the volume's name
+    /// (and for `only` every later token, a folder each).
     Volumes,
     /// A help switch: stop parsing and print that screen.
     Help(HelpScreen),
@@ -1025,7 +1026,8 @@ pub(super) const SWITCHES: &[Switch] = &[
         group: Group::Other,
         quick: false,
         help: "List the exFAT and FAT32 volumes; include, exclude, auto, rescan, pause, resume \
-               or forget X: changes one, from an elevated prompt (see USAGE.md)",
+               or forget X: changes one, and only X: FOLDER ... indexes just those, from an \
+               elevated prompt (see USAGE.md)",
     },
     row(
         &["argv"],
@@ -1805,8 +1807,17 @@ fn take_volumes(tokens: &mut impl Tokens, token: &str) -> Result<VolumesCommand,
         "pause" => VolumeChange::Pause,
         "resume" => VolumeChange::Resume,
         "forget" => VolumeChange::Forget,
+        "only" => {
+            let volume = take_param(tokens, token)?;
+            let mut folders = vec![take_param(tokens, token)?];
+            while let Some(folder) = tokens.next_token()? {
+                folders.push(folder);
+            }
+            let change = VolumeChange::Only(folders);
+            return Ok(VolumesCommand::Change { volume, change });
+        }
         other => {
-            let want = "list, include, exclude, auto, rescan, pause, resume or forget";
+            let want = "list, include, exclude, auto, only, rescan, pause, resume or forget";
             return Err(EsFatal::bad_param(token, other, want));
         }
     };
@@ -2646,6 +2657,13 @@ mod tests {
                 change: VolumeChange::Choose(VolumeChoice::Exclude),
             })
         );
+        assert_eq!(
+            plan(&["--volumes", "only", "X:", "Photos", r"X:\My docs"]).volumes,
+            Some(VolumesCommand::Change {
+                volume: "X:".into(),
+                change: VolumeChange::Only(vec!["Photos".into(), r"X:\My docs".into()]),
+            })
+        );
         let offline = plan(&["--offline", "--json", "x"]);
         assert!(offline.offline && offline.json);
         for refused in [&["--offline", "-csv", "x"][..], &["--offline", "content:x"]] {
@@ -2667,6 +2685,7 @@ mod tests {
             &["--volumes"],
             &["--volumes", "toggle", "X:"],
             &["--volumes", "include"],
+            &["--volumes", "only", "X:"],
         ] {
             assert_eq!(fatal(bad).exit_code, 4, "{bad:?}");
         }

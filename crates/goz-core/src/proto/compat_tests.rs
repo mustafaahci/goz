@@ -376,6 +376,13 @@ fn every_new_frame_round_trips() {
         }),
         r#"{"t":"ChangeVolume","volume":"X:","change":{"choose":"exclude"}}"#
     );
+    assert_eq!(
+        rt_request(&Request::ChangeVolume {
+            volume: "X:".into(),
+            change: VolumeChange::Only(vec!["Photos".into()]),
+        }),
+        r#"{"t":"ChangeVolume","volume":"X:","change":{"only":["Photos"]}}"#
+    );
     rt_response(&Response::Volumes {
         volumes: vec![FatVolume {
             guid: r"\\?\Volume{1}\".into(),
