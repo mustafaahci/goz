@@ -15,6 +15,7 @@ use super::disk::{DiskProps, prop_value, sort_column};
 use super::expr::{Expr, Leaf, Target};
 use super::folder_rank::FolderRanks;
 use super::glob::{CodePointBuf, Glob, decode_into};
+use super::labels::{LabelOrder, extension};
 use super::parse::{Kind, ParsedQuery, SizeRange, Wildcard};
 use super::related::Worked;
 use crate::index::store::NamePair;
@@ -22,7 +23,7 @@ use crate::index::volume::MAX_PATH_HOPS;
 use crate::index::{NameId, VolumeIndex};
 use crate::types::{EntryIdx, Frn, NIL, SortDir, SortKey, SortSpec};
 use memchr::memmem;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -636,7 +637,8 @@ pub fn run_query_refs(
 /// (see [`super::disk::disk_columns`]): its first search, with `disk`
 /// `None`, finds the entries whose values the daemon then reads, and its
 /// second, with what it read, gives the page. The daemon reads them
-/// outside the index lock.
+/// outside the index lock. `labels` is what a sort by type or kind orders
+/// by.
 #[allow(clippy::too_many_arguments)]
 pub fn run_query_refs_disk(
     index: &VolumeIndex,
@@ -649,6 +651,7 @@ pub fn run_query_refs_disk(
     sum_sizes: bool,
     budget: &Budget,
     disk: Option<Arc<DiskProps>>,
+    labels: &LabelOrder,
 ) -> Result<RefOutcome, Stopped> {
     page_refs_disk(
         index,
@@ -662,10 +665,11 @@ pub fn run_query_refs_disk(
         true,
         budget,
         disk,
+        labels,
     )
 }
 
-/// [`page_refs_disk`] with nothing read from disk.
+/// [`page_refs_disk`] with nothing read from disk, and no labels.
 #[allow(clippy::too_many_arguments)]
 fn page_refs(
     index: &VolumeIndex,
@@ -691,6 +695,7 @@ fn page_refs(
         fast,
         budget,
         None,
+        &LabelOrder::default(),
     )
 }
 
@@ -707,7 +712,7 @@ fn page_refs(
 /// rows as it scans (see [`top_k_refs`]). Everything else takes the
 /// candidate path: scan, order, slice. `fast` exists for the tests that hold
 /// these paths equal to the candidate path. See [`run_query_refs`] for what
-/// `budget` stops, and [`run_query_refs_disk`] for `disk`.
+/// `budget` stops, and [`run_query_refs_disk`] for `disk` and `labels`.
 #[allow(clippy::too_many_arguments)]
 fn page_refs_disk(
     index: &VolumeIndex,
@@ -721,6 +726,7 @@ fn page_refs_disk(
     fast: bool,
     budget: &Budget,
     disk: Option<Arc<DiskProps>>,
+    labels: &LabelOrder,
 ) -> Result<RefOutcome, Stopped> {
     let compiled = CompiledQuery::new_with(index, parsed, mount_prefix, budget, disk.clone());
     let disk = disk.as_deref();
@@ -774,7 +780,7 @@ fn page_refs_disk(
     let total = candidates.len() as u64;
     let total_size = sum_sizes.then(|| files_size(index, candidates.iter().map(|c| c.idx)));
     let (start, end) = page_bounds(candidates.len(), offset, limit);
-    order(index, &mut candidates, sort, end, disk);
+    order(index, &mut candidates, sort, end, disk, labels);
     let refs = candidates[start..end]
         .iter()
         .map(|c| HitRef {
@@ -1594,7 +1600,7 @@ fn top_k_applies(
     offset: u32,
     limit: Option<u32>,
 ) -> bool {
-    sort.key != SortKey::Path
+    !matches!(sort.key, SortKey::Path | SortKey::Type | SortKey::Kind)
         && limit.is_some_and(|l| (offset as usize).saturating_add(l as usize) <= TOP_K_MAX)
         && scope.is_none()
         && compiled.source.is_none()
@@ -2176,9 +2182,12 @@ fn order(
     sort: SortSpec,
     end: usize,
     disk: Option<&DiskProps>,
+    labels: &LabelOrder,
 ) {
     if sort.key == SortKey::Path {
         path_keys(index, candidates);
+    } else if matches!(sort.key, SortKey::Type | SortKey::Kind) {
+        label_keys(index, candidates, labels);
     } else {
         for c in candidates.iter_mut() {
             c.key = entry_key(index, sort, c.idx, disk);
@@ -2214,10 +2223,47 @@ fn with_name_ranks(index: &VolumeIndex, candidates: &mut [Candidate]) {
     }
 }
 
+/// Keys a sort by type or kind with the rank of each candidate's label in
+/// the high bits and its name's rank key in the low 33, as
+/// [`with_name_ranks`] does. The few thousand distinct extensions are ordered
+/// once, so no two candidates compare any text but names still waiting for
+/// their rank.
+fn label_keys(index: &VolumeIndex, candidates: &mut [Candidate], labels: &LabelOrder) {
+    use rayon::prelude::*;
+    const SPLIT: usize = 1 << 14;
+    let ext = |c: &Candidate| extension(index.folded_name(c.idx), index.entry(c.idx).is_dir());
+    // Reads only, so a broad match set splits across cores.
+    let distinct = candidates
+        .par_iter()
+        .with_min_len(SPLIT)
+        .fold(FxHashSet::default, |mut set, c| {
+            set.insert(ext(c));
+            set
+        })
+        .reduce(FxHashSet::default, |a, b| {
+            let (mut most, rest) = if a.len() < b.len() { (b, a) } else { (a, b) };
+            most.extend(rest);
+            most
+        });
+    let mut sorted: Vec<Option<&[u8]>> = distinct.into_iter().collect();
+    sorted.sort_unstable_by(|a, b| labels.cmp_extensions(*a, *b));
+    let mut ranks: FxHashMap<Option<&[u8]>, u64> = FxHashMap::default();
+    let mut rank = 0;
+    for (i, &e) in sorted.iter().enumerate() {
+        if i > 0 && labels.cmp_extensions(sorted[i - 1], e).is_ne() {
+            rank += 1;
+        }
+        ranks.insert(e, rank);
+    }
+    candidates.par_iter_mut().with_min_len(SPLIT).for_each(|c| {
+        c.key = (ranks[&ext(c)] << 33) | index.name_rank_key(index.name_id(c.idx));
+    });
+}
+
 /// The key a name, size, date, extension or column sort orders entry `idx`
-/// by. A path sort's
-/// keys need every candidate's folder ranked first, which [`path_keys`]
-/// does, so a path sort is never asked here.
+/// by. A path, type or kind sort's keys need every candidate looked at
+/// first, which [`path_keys`] and [`label_keys`] do, so those are never asked
+/// here.
 fn entry_key(index: &VolumeIndex, sort: SortSpec, idx: EntryIdx, disk: Option<&DiskProps>) -> u64 {
     match sort.key {
         // Two integers per comparison instead of two folded names: see
@@ -2227,7 +2273,7 @@ fn entry_key(index: &VolumeIndex, sort: SortSpec, idx: EntryIdx, disk: Option<&D
         SortKey::Size => size_key(index.entry(idx).size(), sort.dir),
         SortKey::DateModified => mtime_key(index.entry(idx).mtime(), sort.dir),
         SortKey::Extension => extension_key(index.folded_name(idx), index.entry(idx).is_dir()),
-        SortKey::Path => 0,
+        SortKey::Path | SortKey::Type | SortKey::Kind => 0,
         SortKey::DateCreated
         | SortKey::DateAccessed
         | SortKey::Attributes
@@ -3242,7 +3288,7 @@ mod tests {
         sum_sizes: bool,
         fast: bool,
     ) -> RefOutcome {
-        page_refs(
+        page_refs_disk(
             index,
             mount_prefix,
             parsed,
@@ -3253,8 +3299,15 @@ mod tests {
             sum_sizes,
             fast,
             &UNLIMITED,
+            None,
+            &type_order(),
         )
         .unwrap()
+    }
+
+    /// The labels a sort by type is tested with.
+    fn type_order() -> LabelOrder {
+        LabelOrder::new(&crate::query::labels::tests::types())
     }
 
     fn frn(rec: u64) -> Frn {
@@ -5816,7 +5869,8 @@ mod tests {
         "!<a|zz>|e3",
     ];
 
-    const SORT_KEYS: [SortKey; 5] = [
+    const SORT_KEYS: [SortKey; 6] = [
+        SortKey::Type,
         SortKey::Name,
         SortKey::Size,
         SortKey::DateModified,
@@ -6877,6 +6931,14 @@ mod tests {
                         | SortKey::Attributes
                         | SortKey::DateRecentlyChanged => {
                             (column_key(idx, e, sort, None), Vec::new(), fold_name(e))
+                        }
+                        // Folders, then by what the labels call the file.
+                        SortKey::Type | SortKey::Kind => {
+                            let name = fold_name(e);
+                            match super::super::extension(&name, entry.is_dir()) {
+                                None => (0, Vec::new(), name),
+                                Some(ext) => (1, type_order().label(ext).concat(), name.clone()),
+                            }
                         }
                         // Folders, then no extension, then by extension.
                         SortKey::Extension => {

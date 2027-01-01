@@ -21,6 +21,7 @@ pub mod engine;
 mod expr;
 mod folder_rank;
 mod glob;
+pub mod labels;
 mod lex;
 pub mod parse;
 #[cfg(test)]
@@ -48,6 +49,7 @@ pub use engine::{
     sort_extension,
 };
 pub use expr::{Anchors, Expr, FolderPath, Leaf, LenOf, PropTest, Skip, Target};
+pub use labels::LabelOrder;
 pub use parse::{
     Filters, Kind, ParsedQuery, QueryError, SizeRange, Wildcard, parse_query, parse_query_at,
     parse_query_with_case,

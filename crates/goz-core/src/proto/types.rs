@@ -112,6 +112,10 @@ pub mod feature {
     pub const SORT_ATTRIBUTES: &str = "sort:attributes";
     /// `SortKey::DateRecentlyChanged` is understood.
     pub const SORT_DATE_RECENTLY_CHANGED: &str = "sort:date_recently_changed";
+    /// `SortKey::Type` and `QueryRequest::labels` are understood.
+    pub const SORT_TYPE: &str = "sort:type";
+    /// `SortKey::Kind` and `QueryRequest::labels` are understood.
+    pub const SORT_KIND: &str = "sort:kind";
     /// The query flags `want_ctime`, `want_atime`, `want_attrib` and
     /// `want_rtime` are understood.
     pub const COLUMNS: &str = "columns";
@@ -450,6 +454,24 @@ pub struct QueryRequest {
     /// `search_offline_fat_volumes` is on. Their rows are marked.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub include_offline: bool,
+    /// What a sort by type or kind orders by; any other sort ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Labels>,
+}
+
+/// The text a sort by type or kind orders each file by: what the client
+/// shows in that column, which depends on its user's language and programs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Labels {
+    /// Extensions, without their dot, and the label of each. One that is
+    /// not listed has the label `other` makes.
+    pub by_extension: Vec<(String, String)>,
+    /// What stands before and after an extension not listed, in its label
+    /// (`("", " File")`); `None` when those have `plain`.
+    pub other: Option<(String, String)>,
+    /// The label of a file with no extension, or one with a space in it,
+    /// which Windows takes for none.
+    pub plain: String,
 }
 
 /// A server→client message.

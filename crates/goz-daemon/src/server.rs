@@ -24,8 +24,8 @@ use goz_core::proto::{
     patch_results_header, push_results_header,
 };
 use goz_core::query::{
-    BasicInfo, Budget, DiskProps, HitRef, Stopped, column_key, disk_columns, extension_key,
-    mtime_key, parse_query_at, resolve_scope, run_query_refs, run_query_refs_disk, size_key,
+    BasicInfo, Budget, DiskProps, HitRef, LabelOrder, Stopped, column_key, disk_columns,
+    extension_key, mtime_key, parse_query_at, resolve_scope, run_query_refs_disk, size_key,
     sort_extension,
 };
 use goz_core::types::{EntryIdx, Frn, SortDir, SortKey, SortSpec};
@@ -692,6 +692,7 @@ fn stream_query_binary(
 
     let per_vol_limit = q.limit.map(|l| q.offset.saturating_add(l));
     let targets = targets(volumes, &q.scope);
+    let labels = q.labels.as_ref().map(LabelOrder::new).unwrap_or_default();
 
     // One sorted run of references per volume with hits, plus that volume.
     let mut runs: Vec<Run> = Vec::new();
@@ -733,7 +734,7 @@ fn stream_query_binary(
         // ~160 ms across cores, against ~1 s the lock used to be held while
         // every row's path was built here.
         let outcome = if need.is_empty() {
-            let outcome = run_query_refs(
+            let outcome = run_query_refs_disk(
                 &index,
                 vol.mount_prefix(),
                 &parsed,
@@ -743,6 +744,8 @@ fn stream_query_binary(
                 per_vol_limit,
                 q.want_total_size,
                 &budget,
+                None,
+                &labels,
             );
             drop(index);
             outcome
@@ -762,6 +765,7 @@ fn stream_query_binary(
                 false,
                 &budget,
                 None,
+                &labels,
             );
             drop(index);
             match first.and_then(|first| read_disk(vol, &first.refs, &budget)) {
@@ -785,6 +789,7 @@ fn stream_query_binary(
                         q.want_total_size,
                         &budget,
                         Some(props),
+                        &labels,
                     )
                 }
             }
@@ -876,6 +881,7 @@ fn stream_query_binary(
                 &guards,
                 &vols,
                 q.sort,
+                &labels,
                 turn.as_deref(),
                 &mut consumed,
             ) else {
@@ -1197,6 +1203,8 @@ fn features(volumes: &VolumeSet) -> Vec<String> {
         feature::SORT_DATE_ACCESSED,
         feature::SORT_ATTRIBUTES,
         feature::SORT_DATE_RECENTLY_CHANGED,
+        feature::SORT_TYPE,
+        feature::SORT_KIND,
     ]
     .into_iter()
     .map(String::from)
@@ -1736,6 +1744,7 @@ fn next_head(
     guards: &[IndexGuard<'_>],
     vols: &[Arc<VolumeState>],
     sort: SortSpec,
+    labels: &LabelOrder,
     turn: Option<&[usize]>,
     consumed: &mut usize,
 ) -> Option<usize> {
@@ -1758,7 +1767,7 @@ fn next_head(
         }
         best = Some(match best {
             None => ri,
-            Some(bi) if cmp_heads(runs, ri, bi, guards, vols, sort) == Ordering::Less => ri,
+            Some(bi) if cmp_heads(runs, ri, bi, guards, vols, sort, labels) == Ordering::Less => ri,
             Some(bi) => bi,
         });
     }
@@ -1774,6 +1783,7 @@ fn cmp_heads(
     guards: &[IndexGuard<'_>],
     vols: &[Arc<VolumeState>],
     sort: SortSpec,
+    labels: &LabelOrder,
 ) -> Ordering {
     let (ia, ib) = (&*guards[a], &*guards[b]);
     let (ha, hb) = (runs[a].refs[runs[a].pos], runs[b].refs[runs[b].pos]);
@@ -1794,6 +1804,12 @@ fn cmp_heads(
                 .then_with(|| sort_extension(na, da).cmp(sort_extension(nb, db)))
                 .then_with(by_name)
         }
+        SortKey::Type | SortKey::Kind => labels
+            .cmp(
+                (ia.folded_name(ha.idx), ia.entry(ha.idx).is_dir()),
+                (ib.folded_name(hb.idx), ib.entry(hb.idx).is_dir()),
+            )
+            .then_with(by_name),
         SortKey::Path => {
             runs[a].ensure_head_key(ia, vols[a].mount_prefix());
             runs[b].ensure_head_key(ib, vols[b].mount_prefix());
@@ -2791,6 +2807,20 @@ mod tests {
         );
     }
 
+    /// An index of `names` at its root, each a folder or not.
+    fn build(names: &[(&str, bool)]) -> VolumeIndex {
+        let mut index = VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse());
+        for (i, (name, dir)) in names.iter().enumerate() {
+            let frn = 100 + i as u64;
+            index.insert_enum(&if *dir {
+                dir_record(frn, NTFS_ROOT_FRN.0, name)
+            } else {
+                file_record(frn, NTFS_ROOT_FRN.0, name)
+            });
+        }
+        index
+    }
+
     /// An extension sort over two volumes is one order, Everything's:
     /// folders first, then the files without an extension, then by
     /// extension (past the key's first seven bytes too), and by name within
@@ -2798,18 +2828,6 @@ mod tests {
     #[test]
     fn extension_sort_merges_volumes_as_everything_orders() {
         use goz_core::types::SortDir;
-        let build = |names: &[(&str, bool)]| {
-            let mut index = VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse());
-            for (i, (name, dir)) in names.iter().enumerate() {
-                let frn = 100 + i as u64;
-                index.insert_enum(&if *dir {
-                    dir_record(frn, NTFS_ROOT_FRN.0, name)
-                } else {
-                    file_record(frn, NTFS_ROOT_FRN.0, name)
-                });
-            }
-            index
-        };
         let c = build(&[
             ("b.TXT", false),
             ("dir.d", true),
@@ -2861,6 +2879,61 @@ mod tests {
         assert_eq!(order(SortDir::Desc), reversed);
     }
 
+    /// Two volumes sorted by type merge into one order: folders, then each
+    /// file by the label the client gave its extension, then by name.
+    #[test]
+    fn a_type_sort_merges_volumes_by_the_labels_given() {
+        use goz_core::types::SortDir;
+        let vols = set(&[
+            volume(
+                r"C:\",
+                build(&[
+                    ("b.TXT", false),
+                    ("dir", true),
+                    ("z.jpg", false),
+                    ("m.exe", false),
+                ]),
+                VolumePhase::Live,
+            ),
+            volume(
+                r"D:\",
+                build(&[
+                    ("a.txt", false),
+                    ("Zdir", true),
+                    ("a.jpg", false),
+                    ("noext", false),
+                ]),
+                VolumePhase::Live,
+            ),
+        ]);
+        let labels = goz_core::proto::Labels {
+            by_extension: vec![
+                ("txt".into(), "Text Document".into()),
+                ("exe".into(), "Application".into()),
+            ],
+            other: Some((String::new(), " File".into())),
+            plain: "File".into(),
+        };
+        let order = |dir| {
+            let mut q = query("");
+            q.sort = SortSpec {
+                key: SortKey::Type,
+                dir,
+            };
+            q.labels = Some(labels.clone());
+            paths(&encode_query_binary(&vols, q))
+                .into_iter()
+                .map(|p| p.rsplit('\\').next().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut want = vec![
+            "dir", "Zdir", "m.exe", "noext", "a.jpg", "z.jpg", "a.txt", "b.TXT",
+        ];
+        assert_eq!(order(SortDir::Asc), want);
+        want.reverse();
+        assert_eq!(order(SortDir::Desc), want);
+    }
+
     /// The daemon lists what it understands, in `Hello.features`.
     #[test]
     fn hello_lists_the_features() {
@@ -2883,6 +2956,8 @@ mod tests {
                 "sort:date_accessed",
                 "sort:attributes",
                 "sort:date_recently_changed",
+                "sort:type",
+                "sort:kind",
             ],
             "no folder sizes summed and no column indexed on this volume"
         );
@@ -3095,6 +3170,7 @@ mod tests {
             &guards,
             &vols,
             sort,
+            &super::LabelOrder::default(),
             Some(&[0, 1]),
             &mut consumed,
         ) {

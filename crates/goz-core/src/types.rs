@@ -73,6 +73,12 @@ pub enum SortKey {
     DateAccessed,
     Attributes,
     DateRecentlyChanged,
+    /// What Windows calls the file (`JPG File`), and its kind (`Image`):
+    /// folders first, then the files by the labels the request gives
+    /// (`QueryRequest::labels`), then by name. Descending is the exact
+    /// reverse. Listed in `Hello.features` as `sort:type` and `sort:kind`.
+    Type,
+    Kind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,9 +98,12 @@ impl SortSpec {
     /// ascending, size/dates descending.
     pub fn default_for(key: SortKey) -> Self {
         let dir = match key {
-            SortKey::Name | SortKey::Path | SortKey::Extension | SortKey::Attributes => {
-                SortDir::Asc
-            }
+            SortKey::Name
+            | SortKey::Path
+            | SortKey::Extension
+            | SortKey::Attributes
+            | SortKey::Type
+            | SortKey::Kind => SortDir::Asc,
             SortKey::Size
             | SortKey::DateModified
             | SortKey::DateCreated

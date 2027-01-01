@@ -8,7 +8,8 @@ use std::sync::Arc;
 use super::dates::tests::{FixedClock, ft};
 use super::disk_live::{FX9, LIVE9};
 use super::{
-    BasicInfo, Budget, DiskProps, disk_columns, parse_query_at, run_query_refs, run_query_refs_disk,
+    BasicInfo, Budget, DiskProps, LabelOrder, disk_columns, parse_query_at, run_query_refs,
+    run_query_refs_disk,
 };
 use crate::index::{Column, FrnMap, NTFS_ROOT_FRN, VolumeIndex};
 use crate::layout::{LayoutFile, LayoutName};
@@ -129,6 +130,7 @@ fn search(idx: &VolumeIndex, query: &str, sort: SortSpec) -> (Vec<String>, usize
             false,
             &budget,
             None,
+            &LabelOrder::default(),
         )
         .expect("an unlimited budget");
         let mut props = DiskProps::new();
@@ -149,6 +151,7 @@ fn search(idx: &VolumeIndex, query: &str, sort: SortSpec) -> (Vec<String>, usize
             false,
             &budget,
             Some(Arc::new(props)),
+            &LabelOrder::default(),
         );
         (out, read)
     };

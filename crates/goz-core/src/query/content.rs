@@ -733,7 +733,8 @@ pub fn sort_items(items: &mut [ResultItem], sort: SortSpec) {
         let cut = path.iter().rposition(|&b| b == b'\\');
         let name = cut.map_or(&path[..], |i| &path[i + 1..]).to_vec();
         match sort.key {
-            SortKey::Name => (0, Vec::new(), name, path),
+            // The CLI, which sorts here, has no types or kinds to sort by.
+            SortKey::Name | SortKey::Type | SortKey::Kind => (0, Vec::new(), name, path),
             SortKey::Path => {
                 let parent = cut.map_or(Vec::new(), |i| path[..i].to_vec());
                 (0, parent, name, path)

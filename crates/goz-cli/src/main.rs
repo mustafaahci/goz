@@ -527,6 +527,8 @@ mod win {
             want_attrib: plan.columns.contains(&EsColumn::Attributes),
             want_rtime: plan.columns.contains(&EsColumn::DateRecentlyChanged),
             include_offline: plan.offline,
+            // No switch sorts by type or kind.
+            labels: None,
         }
     }
 
@@ -539,6 +541,8 @@ mod win {
             SortKey::Attributes => Some(feature::SORT_ATTRIBUTES),
             SortKey::DateRecentlyChanged => Some(feature::SORT_DATE_RECENTLY_CHANGED),
             SortKey::Extension => Some(feature::SORT_EXTENSION),
+            SortKey::Type => Some(feature::SORT_TYPE),
+            SortKey::Kind => Some(feature::SORT_KIND),
             SortKey::Name | SortKey::Path | SortKey::Size | SortKey::DateModified => None,
         }
     }

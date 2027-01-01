@@ -116,7 +116,9 @@ pub fn sort_column(key: SortKey) -> Option<Column> {
         | SortKey::Path
         | SortKey::Size
         | SortKey::DateModified
-        | SortKey::Extension => None,
+        | SortKey::Extension
+        | SortKey::Type
+        | SortKey::Kind => None,
     }
 }
 

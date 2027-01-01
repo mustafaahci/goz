@@ -26,7 +26,7 @@ pub use frame::{
     decode_response_frame, encode_frame, encode_request, encode_response, encode_response_frame,
 };
 pub use types::{
-    CONFIG_KEYS, ColumnStatus, ConfigChange, DaemonStatus, FatVolume, IndexConfig,
+    CONFIG_KEYS, ColumnStatus, ConfigChange, DaemonStatus, FatVolume, IndexConfig, Labels,
     MAX_CLIENT_FRAME, MAX_SERVER_FRAME, MemPair, OfflineVolume, PAGE_ROWS, PIPE_NAME,
     PROTO_VERSION, ProtoError, QueryRequest, QueryResults, RESCAN_HOURS_KEY, Request, Response,
     ResultItem, SERVICE_NAME, VolumeChange, VolumeChoice, VolumeGen, VolumeMemory, VolumeStatus,

@@ -287,13 +287,15 @@ fn rt_response(resp: &Response) -> String {
     json
 }
 
-/// Every wave 9 sort key.
-const NEW_KEYS: [SortKey; 5] = [
+/// Every sort key added since v0.6.0.
+const NEW_KEYS: [SortKey; 7] = [
     SortKey::Extension,
     SortKey::DateCreated,
     SortKey::DateAccessed,
     SortKey::Attributes,
     SortKey::DateRecentlyChanged,
+    SortKey::Type,
+    SortKey::Kind,
 ];
 
 fn query(sort: SortKey) -> QueryRequest {
