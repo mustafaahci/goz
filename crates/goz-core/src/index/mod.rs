@@ -13,6 +13,7 @@
 // (not a descendant of `index`) would fail to reach. The `pub use` below keeps
 // the three types that are genuinely part of the index's vocabulary public.
 pub mod columns;
+pub mod saved;
 pub(crate) mod store;
 pub mod volume;
 

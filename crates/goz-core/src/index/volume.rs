@@ -50,6 +50,12 @@ pub const NTFS_ROOT_FRN: Frn = Frn(0x0005_0000_0000_0005);
 /// disk (see [`crate::treesync`]).
 pub const WALK_ROOT_FRN: Frn = Frn(1);
 
+/// The minted id numbered `n`. `build` keeps an id of one build from being one
+/// of the build before it.
+pub(crate) fn walked_frn(build: u16, n: u64) -> Frn {
+    Frn(u64::from(build) << 48 | n)
+}
+
 /// Synthetic name for the lost+found root (never collides: `$` names are NTFS
 /// metafiles, and this FRN is unreachable).
 const LOST_FOUND_NAME: &[u8] = b"$LostFound";
@@ -541,6 +547,12 @@ impl VolumeIndex {
     }
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Moves with every change, one that leaves the generation as it is too:
+    /// while it stands still, an [`EntryIdx`] stays what it was.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Marks a change no journal batch made, so the generation moves and
@@ -2396,6 +2408,16 @@ impl VolumeIndex {
                 child
             })
         })
+    }
+
+    /// The first entry of `dir`'s child chain.
+    pub(crate) fn first_child(&self, dir: EntryIdx) -> Option<EntryIdx> {
+        Some(self.entries.first_child(dir)).filter(|&c| c != NIL)
+    }
+
+    /// The entry after `child` in its folder's chain.
+    pub(crate) fn next_child(&self, child: EntryIdx) -> Option<EntryIdx> {
+        Some(self.entries.next_child(child)).filter(|&c| c != NIL)
     }
 
     /// Depth-first walk of every live entry strictly under `root` (the scope

@@ -31,6 +31,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::fold::fold_exact;
+use crate::index::volume::walked_frn;
 use crate::index::{ListedEntry, ListingOutcome, Resolved, VolumeIndex, WALK_ROOT_FRN};
 use crate::notify::{Action, Change};
 use crate::types::Frn;
@@ -297,7 +298,7 @@ impl TreeSync {
                 let mut mint = || {
                     let id = *next_id;
                     *next_id += 1;
-                    Frn(u64::from(build) << 48 | id)
+                    walked_frn(build, id)
                 };
                 let out = index
                     .reconcile_listing(reading.folder, &entries, now_ft, &mut mint)
