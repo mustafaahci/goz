@@ -355,6 +355,7 @@ fn focused(app: &App) -> Focus {
                 mtime: r.mtime,
                 ctime: r.ctime,
                 is_dir: r.is_dir,
+                offline: r.offline,
                 icon: Cell::new(r.icon.get()),
                 more: Cell::new(r.more.get()),
                 asked: r.asked,

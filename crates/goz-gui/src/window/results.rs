@@ -591,13 +591,15 @@ impl App {
         (self.selected_held(), selected)
     }
 
-    /// The picked rows' paths and kinds.
+    /// The picked rows' paths and kinds, without those on a volume that is
+    /// not attached.
     pub(super) fn picked_targets(&self) -> (Vec<Target>, usize) {
         let (held, selected) = self.picked();
         let m = self.model.borrow();
         let targets = held
             .iter()
             .filter_map(|&i| m.row(i))
+            .filter(|row| !row.offline)
             .map(|row| Target {
                 path: row.path.to_vec(),
                 is_dir: row.is_dir,
@@ -615,6 +617,15 @@ impl App {
     /// the `selected` rows; an action that took them all takes away a note
     /// about an earlier one.
     pub(super) fn note_partial(&self, act: Act, done: usize, selected: usize) {
+        let left_out = done < selected && {
+            let held = self.selected_held();
+            let m = self.model.borrow();
+            held.iter().filter_map(|&i| m.row(i)).any(|row| row.offline)
+        };
+        if left_out {
+            let why = "Left out what is on a volume that is not attached";
+            return self.show_note(crate::text::tr(why).into());
+        }
         match partial_note(act, done, selected) {
             Some(text) => self.show_note(text),
             None => self.clear_note(),
@@ -761,12 +772,9 @@ impl App {
         if self.fetch_first(Then::Files(effect)) {
             return;
         }
-        let (held, selected) = self.picked();
-        let files = {
-            let m = self.model.borrow();
-            Files::new(held.iter().filter_map(|&i| m.row(i)).map(|r| &r.path[..]))
-        };
-        if !held.is_empty() && !clipboard::put_files(self.hwnd, &files, effect) {
+        let (paths, selected) = self.picked_paths();
+        let files = Files::new(paths.iter().map(|p| &p[..]));
+        if !paths.is_empty() && !clipboard::put_files(self.hwnd, &files, effect) {
             self.copy_failed();
             return;
         }
@@ -774,7 +782,7 @@ impl App {
             Effect::Copy => Act::Copy,
             Effect::Move => Act::Cut,
         };
-        self.note_partial(act, held.len(), selected);
+        self.note_partial(act, paths.len(), selected);
     }
 
     /// The column under `pt` (the list's client coordinates) on a row, by

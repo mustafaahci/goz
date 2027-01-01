@@ -2489,6 +2489,7 @@ impl App {
                 incomplete: false,
                 metadata_pending: false,
                 total_size: None,
+                offline: Vec::new(),
                 elapsed: Duration::ZERO,
             };
             // Posted to this thread's window, which takes it with the
@@ -2637,6 +2638,7 @@ impl App {
                 incomplete,
                 metadata_pending,
                 total_size,
+                offline,
                 elapsed,
             } => {
                 let (refresh, fresh) = {
@@ -2674,6 +2676,7 @@ impl App {
                 m.total = total;
                 m.incomplete = incomplete;
                 m.metadata_pending = metadata_pending;
+                m.offline = offline;
                 if total_size.is_some() {
                     m.total_size = total_size;
                 }
@@ -3148,8 +3151,11 @@ fn status_text(s: &DaemonStatus) -> String {
         let entries = crate::text::fmt("{} entries", &[&format::grouped(v.entries)]);
         let phase = phase_text(&v.phase);
         out.push_str(&format!("{mounts}    {phase}    {entries}"));
-        if v.walk.is_some() {
+        if let Some(walk) = &v.walk {
             out.push_str(&format!("    ({})", v.filesystem));
+            if let Some(progress) = crate::indexes::progress(walk) {
+                out.push_str(&format!("    {progress}"));
+            }
         }
         if v.metadata_pending {
             out.push_str(crate::text::tr("    (reading sizes and dates)"));

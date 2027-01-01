@@ -650,15 +650,16 @@ impl App {
         let selected = self.selected(2);
         let focused = usize::try_from(lv::next_item(self.list, -1, LVNI_FOCUSED)).ok();
         let m = self.model.borrow();
+        let held = |i: usize| m.peek(i).filter(|r| !r.offline);
         if let [only] = selected[..]
-            && let Some(row) = m.peek(only)
+            && let Some(row) = held(only)
             && row.is_dir
         {
             return Some(row.path.to_vec());
         }
         let row = focused
-            .and_then(|i| m.peek(i))
-            .or_else(|| selected.first().and_then(|&i| m.peek(i)))?;
+            .and_then(held)
+            .or_else(|| selected.first().and_then(|&i| held(i)))?;
         parent(&row.path).map(<[u16]>::to_vec)
     }
 

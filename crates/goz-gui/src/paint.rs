@@ -239,6 +239,9 @@ pub fn row(app: &App, dis: &DRAWITEMSTRUCT) {
         {
             fg = c;
         }
+        if row.offline && !st.selected {
+            fg = pal.dim;
+        }
         gdi::set_text_color(hdc, fg);
         let hl = Hl {
             fg: pal.hl_fg,

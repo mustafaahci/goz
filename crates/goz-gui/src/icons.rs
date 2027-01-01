@@ -144,7 +144,7 @@ impl Icons {
         let ext = extension(row.name());
         let generic = self.of_type(&ext);
         let mut dropped = None;
-        if own == UNSET && wants_own(&ext) {
+        if own == UNSET && !row.offline && wants_own(&ext) {
             let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             // Rows of another search are not looked up (`reset` has not
             // caught up); they stay UNSET and ask again on their next draw.

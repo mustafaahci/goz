@@ -2,6 +2,7 @@
 //! right edge, the total size, the search options in force, and gozd's own
 //! state. Double-clicking an option's label turns that option off.
 
+use goz_core::proto::OfflineVolume;
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     DC_BRUSH, DC_PEN, DT_CALCRECT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE, ETO_CLIPPED, HDC,
@@ -235,6 +236,18 @@ pub fn left_parts(total: u64, selection: Selection) -> Vec<String> {
     parts
 }
 
+/// The volumes searched that are not attached, and when each was saved: what
+/// is known of it is from then.
+fn offline_text(volumes: &[OfflineVolume]) -> String {
+    let named = |v: &OfflineVolume| {
+        let mut date = Vec::new();
+        format::date(v.saved_ft, &mut date);
+        format!("{} ({})", v.name(), String::from_utf16_lossy(&date))
+    };
+    let names: Vec<String> = volumes.iter().map(named).collect();
+    crate::text::fmt("Not attached, as saved: {}", &[&names.join(", ")])
+}
+
 /// The size the right edge shows: the selection's when there is one, else
 /// the whole result's. A selection of every row is the whole result; any
 /// other is summed from the rows held, which may be only part of it.
@@ -310,6 +323,13 @@ pub fn paint(app: &App, hdc: HDC) {
         if let Some(text) = state {
             right.push(Part {
                 text,
+                colour: pal.dim,
+                indicator: None,
+            });
+        }
+        if !m.offline.is_empty() {
+            right.push(Part {
+                text: offline_text(&m.offline),
                 colour: pal.dim,
                 indicator: None,
             });

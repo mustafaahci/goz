@@ -136,6 +136,7 @@ mod tests {
             mtime: None,
             ctime: None,
             is_dir,
+            offline: false,
             icon: Cell::new(0),
             more: Default::default(),
             asked: Default::default(),

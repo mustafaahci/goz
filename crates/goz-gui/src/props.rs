@@ -281,7 +281,7 @@ impl Reader {
     /// dropped to make room, if any, is to be marked unasked again
     /// ([`unask`]).
     pub fn ask(&self, row: &Row, epoch: u64, index: usize) -> Option<usize> {
-        if !row.more.get().wants_disk() {
+        if row.offline || !row.more.get().wants_disk() {
             return None;
         }
         let shared = self.shared();

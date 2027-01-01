@@ -102,6 +102,7 @@ pub mod order {
     pub const KEYBOARD: u32 = 80;
     pub const HISTORY: u32 = 100;
     pub const INDEXES: u32 = 200;
+    pub const FAT_VOLUMES: u32 = 210;
     pub const ADVANCED: u32 = 900;
 }
 
@@ -187,7 +188,7 @@ pub struct Rows<'a> {
 pub const LABEL: u16 = 0xffff;
 
 impl<'a> Rows<'a> {
-    fn new(t: &'a mut Template) -> Rows<'a> {
+    pub fn new(t: &'a mut Template) -> Rows<'a> {
         Rows {
             t,
             x: 8,

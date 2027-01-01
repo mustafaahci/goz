@@ -20,10 +20,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::win;
-use goz_core::proto::{ConfigChange, feature};
+use goz_core::proto::{
+    ConfigChange, FatVolume, RESCAN_HOURS_KEY, VolumeChange, VolumeChoice, VolumeStatus, WalkInfo,
+    feature,
+};
 
-/// The settings, as gozd's options name them (Everything's names but for the
-/// last), in the page's order.
+/// The settings that are on or off, as gozd's options name them: Everything's
+/// names, then goz's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     IndexRecentChanges,
@@ -37,12 +40,17 @@ pub enum Key {
     IndexAttributes,
     FastAttributesSort,
     FastExtensionSort,
-    /// goz's own: Everything lists its volumes on other pages.
     IndexFatVolumes,
+    IndexRemovableFatVolumes,
+    SaveFatIndex,
+    SearchOfflineFatVolumes,
+    FatLowPriority,
 }
 
+const KEYS: usize = Key::ALL.len();
+
 impl Key {
-    pub const ALL: [Key; 12] = [
+    pub const ALL: [Key; 16] = [
         Key::IndexRecentChanges,
         Key::FastSizeSort,
         Key::IndexFolderSize,
@@ -55,6 +63,10 @@ impl Key {
         Key::FastAttributesSort,
         Key::FastExtensionSort,
         Key::IndexFatVolumes,
+        Key::IndexRemovableFatVolumes,
+        Key::SaveFatIndex,
+        Key::SearchOfflineFatVolumes,
+        Key::FatLowPriority,
     ];
 
     /// Everything's name for it (its INI key, gozd's `Config` field).
@@ -72,24 +84,34 @@ impl Key {
             Key::FastAttributesSort => "fast_attributes_sort",
             Key::FastExtensionSort => "fast_extension_sort",
             Key::IndexFatVolumes => "index_fat_volumes",
+            Key::IndexRemovableFatVolumes => "auto_include_removable_fat_volumes",
+            Key::SaveFatIndex => "save_fat_index",
+            Key::SearchOfflineFatVolumes => "search_offline_fat_volumes",
+            Key::FatLowPriority => "fat_low_priority",
         }
     }
 
-    /// Everything's default (`generated_full_ini_1424b.ini`).
+    /// Everything's default (`generated_full_ini_1424b.ini`), or gozd's.
     pub fn default_value(self) -> bool {
         matches!(
             self,
-            Key::FastSizeSort | Key::IndexFolderSize | Key::FastDateModifiedSort
+            Key::FastSizeSort
+                | Key::IndexFolderSize
+                | Key::FastDateModifiedSort
+                | Key::SaveFatIndex
+                | Key::FatLowPriority
         )
     }
 
     /// The setting a fast sort needs on (Everything greys "Fast date created
-    /// sort" while "Index date created" is off).
+    /// sort" while "Index date created" is off); a volume that is not attached
+    /// is searched as it was saved.
     pub fn needs(self) -> Option<Key> {
         match self {
             Key::FastDateCreatedSort => Some(Key::IndexDateCreated),
             Key::FastDateAccessedSort => Some(Key::IndexDateAccessed),
             Key::FastAttributesSort => Some(Key::IndexAttributes),
+            Key::SearchOfflineFatVolumes => Some(Key::SaveFatIndex),
             _ => None,
         }
     }
@@ -105,22 +127,30 @@ impl Key {
 
 /// gozd's index settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexConfig([bool; 12]);
+pub struct IndexConfig {
+    on: [bool; KEYS],
+    /// How often every folder of an exFAT or FAT32 volume is read again; 0
+    /// for never.
+    pub rescan_hours: u32,
+}
 
 impl Default for IndexConfig {
     /// Everything's defaults.
     fn default() -> IndexConfig {
-        IndexConfig(Key::ALL.map(Key::default_value))
+        IndexConfig {
+            on: Key::ALL.map(Key::default_value),
+            rescan_hours: 0,
+        }
     }
 }
 
 impl IndexConfig {
     pub fn get(&self, key: Key) -> bool {
-        self.0[key.at()]
+        self.on[key.at()]
     }
 
     pub fn set(&mut self, key: Key, on: bool) {
-        self.0[key.at()] = on;
+        self.on[key.at()] = on;
     }
 
     /// From gozd's answer, by Everything's names; a name missing keeps
@@ -137,30 +167,39 @@ impl IndexConfig {
 
     /// What changes `self` into `new`.
     pub fn change_to(&self, new: &IndexConfig) -> IndexChange {
-        IndexChange(Key::ALL.map(|k| (self.get(k) != new.get(k)).then_some(new.get(k))))
+        IndexChange {
+            on: Key::ALL.map(|k| (self.get(k) != new.get(k)).then_some(new.get(k))),
+            rescan_hours: (self.rescan_hours != new.rescan_hours).then_some(new.rescan_hours),
+        }
     }
 }
 
 /// A change to gozd's settings: each setting to set, or `None` to keep.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IndexChange([Option<bool>; 12]);
+pub struct IndexChange {
+    on: [Option<bool>; KEYS],
+    rescan_hours: Option<u32>,
+}
 
 impl IndexChange {
     pub fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
+        self.on.iter().all(Option::is_none) && self.rescan_hours.is_none()
     }
 
-    /// The settings it sets, by Everything's names (gozd's `SetConfig`).
+    /// What it turns on and off, by gozd's names.
     pub fn pairs(&self) -> Vec<(&'static str, bool)> {
         Key::ALL
             .into_iter()
-            .filter_map(|k| Some((k.name(), self.0[k.at()]?)))
+            .filter_map(|k| Some((k.name(), self.on[k.at()]?)))
             .collect()
     }
 
     /// gozd's `SetConfig` for it.
     pub fn to_gozd(self) -> ConfigChange {
-        let mut c = ConfigChange::default();
+        let mut c = ConfigChange {
+            fat_rescan_hours: self.rescan_hours,
+            ..ConfigChange::default()
+        };
         for (name, on) in self.pairs() {
             if let Some(slot) = c.slot(name) {
                 *slot = Some(on);
@@ -175,12 +214,85 @@ impl IndexChange {
         for (name, on) in self.pairs() {
             out.push_str(&format!(" {name}={}", u8::from(on)));
         }
+        if let Some(hours) = self.rescan_hours {
+            out.push_str(&format!(" {RESCAN_HOURS_KEY}={hours}"));
+        }
         out
     }
 }
 
-/// Where Options > Indexes reads and writes gozd's settings. Both calls run
-/// on a thread of their own, never the window's.
+/// An exFAT or FAT32 volume, and how its index stands while it is indexed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Volume {
+    pub fat: FatVolume,
+    pub status: Option<VolumeStatus>,
+}
+
+impl Volume {
+    /// What tells it from every other (two cards can share the GUID).
+    pub fn id(&self) -> (&str, u32) {
+        (&self.fat.guid, self.fat.serial)
+    }
+
+    /// What to call it in a request: where it is, or its serial number, as
+    /// another volume may be there now.
+    pub fn name(&self) -> String {
+        match self.fat.mounts.first().filter(|_| self.fat.attached) {
+            Some(mount) => mount.trim_end_matches('\\').to_owned(),
+            None => format!(
+                "{:04X}-{:04X}",
+                self.fat.serial >> 16,
+                self.fat.serial & 0xFFFF
+            ),
+        }
+    }
+}
+
+/// How far the read of every folder is, while there is one.
+pub fn progress(walk: &WalkInfo) -> Option<String> {
+    if walk.of_folders == 0 {
+        return None;
+    }
+    let text = match (walk.paused, walk.scanned_ft) {
+        (true, _) => "Paused, {} of {} folders read",
+        // The first read does not know how many there are.
+        (false, None) => "Reading folders: {}, {} found",
+        (false, Some(_)) => "Checking folders: {} of {}",
+    };
+    let [read, of] = [walk.read_folders, walk.of_folders].map(crate::format::grouped);
+    Some(crate::text::fmt(text, &[&read, &of]))
+}
+
+/// The arguments of `goz.exe` that make `change` to the volume called `name`.
+/// They are read as most programs read theirs (`-argv`), so quotes around a
+/// name hold whatever a path may have in it.
+fn volume_args(name: &str, change: &VolumeChange) -> Result<String, String> {
+    let (what, folders) = match change {
+        VolumeChange::Choose(VolumeChoice::Include) => ("include", &[][..]),
+        VolumeChange::Choose(VolumeChoice::Exclude) => ("exclude", &[][..]),
+        VolumeChange::Choose(VolumeChoice::Auto) => ("auto", &[][..]),
+        VolumeChange::Only(folders) if folders.is_empty() => ("include", &[][..]),
+        VolumeChange::Only(folders) => ("only", &folders[..]),
+        VolumeChange::Rescan => ("rescan", &[][..]),
+        VolumeChange::Pause => ("pause", &[][..]),
+        VolumeChange::Resume => ("resume", &[][..]),
+        VolumeChange::Forget => ("forget", &[][..]),
+    };
+    let mut out = format!("-argv --volumes {what}");
+    for arg in std::iter::once(name).chain(folders.iter().map(String::as_str)) {
+        // No path has a quote, and one at the end would be taken for an
+        // escape: this runs as administrator.
+        let arg = arg.trim_end_matches(['\\', '/']);
+        if arg.is_empty() || arg.contains(|c: char| c == '"' || c.is_control()) {
+            return Err(crate::text::fmt("{} is not a folder", &[&arg]));
+        }
+        out.push_str(&format!(" \"{arg}\""));
+    }
+    Ok(out)
+}
+
+/// Where Options > Indexes and its pages read and write gozd's settings. All
+/// calls run on a thread of their own, never the window's.
 pub trait IndexSettings: Send + Sync {
     /// The settings now, or why they cannot be had.
     fn get(&self) -> Result<IndexConfig, String>;
@@ -188,6 +300,12 @@ pub trait IndexSettings: Send + Sync {
     /// Changes what `change` sets: the status bar's words when done, or
     /// why it was not (gozd's "needs administrator").
     fn set(&self, change: &IndexChange) -> Result<String, String>;
+
+    /// The exFAT and FAT32 volumes, or why they cannot be had.
+    fn volumes(&self) -> Result<Vec<Volume>, String>;
+
+    /// Changes the one called `name`, as [`Self::set`].
+    fn change_volume(&self, name: &str, change: &VolumeChange) -> Result<String, String>;
 }
 
 /// A gozd that cannot report or change its settings: gozd 0.6 and older,
@@ -217,6 +335,14 @@ impl IndexSettings for NoConfig {
     fn set(&self, _change: &IndexChange) -> Result<String, String> {
         Err(NoConfig::reason())
     }
+
+    fn volumes(&self) -> Result<Vec<Volume>, String> {
+        Err(NoConfig::reason())
+    }
+
+    fn change_volume(&self, _name: &str, _change: &VolumeChange) -> Result<String, String> {
+        Err(NoConfig::reason())
+    }
 }
 
 /// gozd's settings over `GetConfig` and `SetConfig` (a gozd that lists
@@ -226,31 +352,31 @@ pub struct GozdConfig;
 impl IndexSettings for GozdConfig {
     fn get(&self) -> Result<IndexConfig, String> {
         let c = crate::client::get_config()?;
-        Ok(IndexConfig::from_pairs(c.entries()))
+        Ok(IndexConfig {
+            rescan_hours: c.fat_rescan_hours,
+            ..IndexConfig::from_pairs(c.entries())
+        })
     }
 
     fn set(&self, change: &IndexChange) -> Result<String, String> {
         if change.is_empty() {
             return Ok(crate::text::tr("gozd's index settings are as they were").into());
         }
-        if goz_winfs::current_process_is_elevated_admin().unwrap_or(false) {
+        if is_elevated() {
             crate::client::set_config(change.to_gozd())?;
         } else {
-            // gozd takes them from an elevated administrator only: one
-            // elevated goz.exe asks the user once, and gozd is read back.
-            let goz = goz_exe().ok_or(crate::text::tr(
-                "goz.exe was not found beside gozd.exe or on the PATH, and goz-gui is not \
-                 running as administrator",
-            ))?;
-            run_elevated(&goz, &change.goz_args())?;
+            run_goz(&change.goz_args())?;
         }
         let now = self.get()?;
-        let missed: Vec<&str> = change
+        let mut missed: Vec<&str> = change
             .pairs()
             .into_iter()
             .filter(|&(name, on)| Key::named(name).is_some_and(|k| now.get(k) != on))
             .map(|(name, _)| name)
             .collect();
+        if change.rescan_hours.is_some_and(|h| now.rescan_hours != h) {
+            missed.push(RESCAN_HOURS_KEY);
+        }
         if !missed.is_empty() {
             return Err(crate::text::fmt(
                 "gozd kept {} as it was",
@@ -259,6 +385,49 @@ impl IndexSettings for GozdConfig {
         }
         Ok(crate::text::tr("gozd's index settings were changed").into())
     }
+
+    fn volumes(&self) -> Result<Vec<Volume>, String> {
+        let mut status = crate::client::index_status()?.volumes;
+        let with_status = |fat: FatVolume| Volume {
+            status: status
+                .iter()
+                .position(|s| fat.attached && s.guid == fat.guid && s.walk.is_some())
+                .map(|i| status.swap_remove(i)),
+            fat,
+        };
+        let volumes = crate::client::fat_volumes()?;
+        Ok(volumes.into_iter().map(with_status).collect())
+    }
+
+    fn change_volume(&self, name: &str, change: &VolumeChange) -> Result<String, String> {
+        if is_elevated() {
+            crate::client::change_volume(name.to_owned(), change.clone())?;
+        } else {
+            run_goz(&volume_args(name, change)?)?;
+        }
+        let done = match change {
+            VolumeChange::Choose(_) | VolumeChange::Only(_) => "gozd's index settings were changed",
+            VolumeChange::Rescan => "Every folder is read again",
+            VolumeChange::Pause => "Reading every folder waits until it is resumed",
+            VolumeChange::Resume => "Reading every folder goes on",
+            VolumeChange::Forget => "What was saved of the volume is deleted",
+        };
+        Ok(crate::text::tr(done).into())
+    }
+}
+
+fn is_elevated() -> bool {
+    goz_winfs::current_process_is_elevated_admin().unwrap_or(false)
+}
+
+/// gozd takes changes from an elevated administrator only: one elevated
+/// goz.exe asks the user once.
+fn run_goz(args: &str) -> Result<(), String> {
+    let goz = goz_exe().ok_or(crate::text::tr(
+        "goz.exe was not found beside gozd.exe or on the PATH, and goz-gui is not \
+         running as administrator",
+    ))?;
+    run_elevated(&goz, args)
 }
 
 /// The settings' source for the gozd running: gozd's own when it lists
@@ -358,14 +527,9 @@ fn run_elevated(exe: &Path, args: &str) -> Result<(), String> {
     let done = process.wait(60_000);
     let code = process.exit_code().unwrap_or(1);
     match (done, code) {
-        (false, _) => {
-            Err(crate::text::tr("goz.exe --config set did not finish in a minute").into())
-        }
+        (false, _) => Err(crate::text::tr("goz.exe did not finish in a minute").into()),
         (true, 0) => Ok(()),
-        (true, c) => Err(crate::text::fmt(
-            "goz.exe --config set ended with code {}",
-            &[&c],
-        )),
+        (true, c) => Err(crate::text::fmt("goz.exe ended with code {}", &[&c])),
     }
 }
 
@@ -386,7 +550,9 @@ mod tests {
             [
                 "fast_size_sort",
                 "index_folder_size",
-                "fast_date_modified_sort"
+                "fast_date_modified_sort",
+                "save_fat_index",
+                "fat_low_priority"
             ]
         );
         for k in Key::ALL {
@@ -411,6 +577,55 @@ mod tests {
         );
     }
 
+    /// goz.exe reads back what it is given, whatever a folder is called.
+    #[test]
+    fn a_volumes_change_survives_the_command_line() {
+        use goz_core::escompat::{Command, VolumesCommand, parse_command_line};
+        let read = |args: &str| {
+            let line = format!(r#""C:\Program Files\goz\goz.exe" {args}"#);
+            match parse_command_line(&line) {
+                Ok(Command::Run(plan)) => plan.volumes,
+                other => panic!("{line}: {other:?}"),
+            }
+        };
+        let only =
+            |folders: &[&str]| VolumeChange::Only(folders.iter().map(|&f| f.to_owned()).collect());
+        for change in [
+            VolumeChange::Choose(VolumeChoice::Include),
+            VolumeChange::Choose(VolumeChoice::Exclude),
+            VolumeChange::Choose(VolumeChoice::Auto),
+            VolumeChange::Rescan,
+            VolumeChange::Pause,
+            VolumeChange::Resume,
+            VolumeChange::Forget,
+            only(&[
+                "Photos",
+                r"My docs\2026 é",
+                "-n",
+                "--config set x=1",
+                "a=b, c",
+            ]),
+        ] {
+            let want = VolumesCommand::Change {
+                volume: "X:".into(),
+                change: change.clone(),
+            };
+            assert_eq!(read(&volume_args("X:", &change).unwrap()), Some(want));
+        }
+        assert_eq!(
+            volume_args("X:", &only(&[r"a b\"])).unwrap(),
+            r#"-argv --volumes only "X:" "a b""#
+        );
+        assert!(
+            volume_args("X:", &only(&[]))
+                .unwrap()
+                .ends_with(r#"include "X:""#)
+        );
+        for bad in [r#"a" --volumes forget "X:"#, "a\nb", r"\"] {
+            assert!(volume_args("X:", &only(&[bad])).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn an_old_gozd_says_why() {
         // A gozd that lists no "config" (v0.6.0): the page says why.
@@ -433,6 +648,7 @@ mod tests {
         let mut new = old;
         new.set(Key::IndexAttributes, true);
         new.set(Key::FastSizeSort, false);
+        new.rescan_hours = 24;
         let change = old.change_to(&new);
         let c = change.to_gozd();
         assert_eq!(c.index_attributes, Some(true));
@@ -440,12 +656,13 @@ mod tests {
         assert_eq!(c.index_date_created, None);
         assert_eq!(
             change.goz_args(),
-            "--config set fast_size_sort=0 index_attributes=1"
+            "--config set fast_size_sort=0 index_attributes=1 fat_rescan_hours=24"
         );
         // gozd's answer reads back by the same names.
-        let back =
-            IndexConfig::from_pairs(goz_core::proto::IndexConfig::default().with(&c).entries());
-        assert_eq!(back, new);
+        let now = goz_core::proto::IndexConfig::default().with(&c);
+        assert_eq!(now.fat_rescan_hours, 24);
+        let back = IndexConfig::from_pairs(now.entries());
+        assert_eq!(new.change_to(&back).pairs(), []);
     }
 
     #[test]

@@ -321,7 +321,7 @@ impl App {
         // The thumbnail is drawn while the row is borrowed (GDI only); the
         // icon after, as the shell's icon lists can take messages while
         // they load an icon, and those can come back here.
-        let (icon, name, spans) = {
+        let (icon, name, spans, offline) = {
             let m = self.model.borrow();
             let Some(row) = m.row(index) else {
                 drop(m);
@@ -350,19 +350,27 @@ impl App {
                 // There is no picture for it: its type's icon.
                 Some(None) => Some(None),
                 None => {
-                    self.thumbs.request(index, &row.path);
+                    if !row.offline {
+                        self.thumbs.request(index, &row.path);
+                    }
                     Some(None)
                 }
             });
             // The type's icon, never the file's own (`Icons::type_icon`):
             // a program's own icon comes as its thumbnail.
             let icon = icon.map(|shared| shared.unwrap_or_else(|| self.icons.type_icon(row)));
-            (icon, row.name().to_vec(), scratch.name_spans.clone())
+            let name = row.name().to_vec();
+            (icon, name, scratch.name_spans.clone(), row.offline)
         };
         if let Some(icon) = icon {
             self.draw_big_icon(hdc, icon, &geo.thumb);
         }
         let fonts = self.fonts.borrow();
+        let text = if offline && !state.selected {
+            pal.dim
+        } else {
+            text
+        };
         name_lines(hdc, &geo.text, &name, &spans, &fonts, text);
         if bits & LVIS_FOCUSED != 0 && list_focused {
             gdi::draw_focus_rect(hdc, &geo.cell);

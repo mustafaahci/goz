@@ -19,6 +19,7 @@ mod view;
 mod advanced;
 mod fonts_colors;
 // Wave 9 (B1): Indexes, over gozd's settings.
+mod fat_volumes;
 mod indexes;
 
 /// The pages, in any order: the dialog puts them in Everything's
@@ -55,6 +56,7 @@ fn pages() -> Vec<Box<dyn Page>> {
 
     // Wave 9 (B1): Indexes.
     pages.push(Box::new(indexes::Indexes::new()));
+    pages.push(Box::new(fat_volumes::FatVolumes::new()));
 
     pages
 }

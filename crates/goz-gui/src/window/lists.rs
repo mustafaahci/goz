@@ -309,7 +309,8 @@ impl App {
                     details: false,
                 };
                 let streamed = crate::client::stream_range(&stop, &search, range, |rows, _| {
-                    paths.extend(rows.iter().map(|r| String::from_utf16_lossy(&r.path)));
+                    let there = rows.iter().filter(|r| !r.offline);
+                    paths.extend(there.map(|r| String::from_utf16_lossy(&r.path)));
                     Ok(paths.len() <= SAVE_MAX)
                 });
                 let names = match streamed {

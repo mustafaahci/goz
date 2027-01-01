@@ -668,9 +668,90 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("I&ndex attributes", "索引属性(&N)"),
     ("Fast attrib&utes sort", "快速属性排序(&U)"),
     ("Fast e&xtension sort", "快速扩展名排序(&X)"),
+    ("[not attached: {}] ", "[未连接：{}] "),
     (
-        "Index exFAT and FAT32 &volumes",
-        "索引 exFAT 和 FAT32 卷(&V)",
+        "this gozd does not list the \"{}\" feature",
+        "此 gozd 未提供“{}”功能",
+    ),
+    (
+        "Paused, {} of {} folders read",
+        "已暂停，已读取 {} / {} 个文件夹",
+    ),
+    (
+        "Reading folders: {}, {} found",
+        "正在读取文件夹：已读取 {} 个，已发现 {} 个",
+    ),
+    ("Checking folders: {} of {}", "正在检查文件夹：{} / {}"),
+    ("{} is not a folder", "{} 不是文件夹"),
+    ("Every folder is read again", "正在重新读取所有文件夹"),
+    (
+        "Reading every folder waits until it is resumed",
+        "读取所有文件夹已暂停，直到继续",
+    ),
+    ("Reading every folder goes on", "继续读取所有文件夹"),
+    (
+        "What was saved of the volume is deleted",
+        "已删除该卷保存的索引",
+    ),
+    (
+        "goz.exe did not finish in a minute",
+        "goz.exe 在一分钟内未完成",
+    ),
+    ("goz.exe ended with code {}", "goz.exe 以代码 {} 结束"),
+    ("Not attached, as saved: {}", "未连接，按保存时的内容：{}"),
+    ("As the boxes above say", "按上面的选项"),
+    ("Volume", "卷"),
+    ("Label", "卷标"),
+    ("File system", "文件系统"),
+    ("State", "状态"),
+    ("Not attached", "未连接"),
+    ("Not attached, saved {}", "未连接，保存于 {}"),
+    ("Starting", "正在启动"),
+    ("Not indexed", "未索引"),
+    ("Indexed, {} entries", "已索引，{} 个条目"),
+    (
+        "These are gozd's settings, for every user of this computer; changing them takes goz-gui run as administrator.",
+        "这些是 gozd 的设置，适用于此计算机的所有用户；更改它们需要以管理员身份运行 goz-gui。",
+    ),
+    ("FAT Volumes", "FAT 卷"),
+    (
+        "Index &fixed exFAT and FAT32 volumes",
+        "索引固定的 exFAT 和 FAT32 卷(&F)",
+    ),
+    (
+        "Index &removable exFAT and FAT32 volumes",
+        "索引可移动的 exFAT 和 FAT32 卷(&R)",
+    ),
+    ("&Index this volume:", "索引此卷(&I):"),
+    (
+        "&Only these folders of it, one a line:",
+        "仅索引其中的这些文件夹，每行一个(&O):",
+    ),
+    ("Rescan &Now", "立即重新扫描(&N)"),
+    ("&Pause", "暂停(&P)"),
+    ("Re&sume", "继续(&S)"),
+    ("For&get Saved Index", "删除已保存的索引(&G)"),
+    (
+        "Sa&ve the index, to search at once after a start",
+        "保存索引，启动后即可搜索(&V)",
+    ),
+    (
+        "Search volumes that are not &attached, as last saved",
+        "按上次保存的内容搜索未连接的卷(&A)",
+    ),
+    (
+        "Check folders at low &disk priority",
+        "以低磁盘优先级检查文件夹(&D)",
+    ),
+    ("&Check every folder every", "检查所有文件夹的间隔(&C)"),
+    ("hours (0: only when needed)", "小时(0：仅在需要时)"),
+    (
+        "Asking gozd for its index settings…",
+        "正在向 gozd 查询索引设置…",
+    ),
+    (
+        "Left out what is on a volume that is not attached",
+        "已略过未连接的卷上的项目",
     ),
     ("&Force Rebuild", "强制重建(&F)"),
     ("Show &commands containing:", "显示包含以下内容的命令(&C):"),
@@ -1240,14 +1321,6 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "goz 暂不能应用此筛选器的 {}：已保留，但不会在菜单中提供。",
     ),
     (
-        "goz.exe --config set did not finish in a minute",
-        "goz.exe --config set 在一分钟内未完成",
-    ),
-    (
-        "goz.exe --config set ended with code {}",
-        "goz.exe --config set 以代码 {} 结束",
-    ),
-    (
         "gozd has not answered goz-gui yet, so its index settings cannot be shown.",
         "gozd 尚未响应 goz-gui，因此无法显示其索引设置。",
     ),
@@ -1743,10 +1816,6 @@ pub const ENTRIES: &[(&str, &str)] = &[
     (
         "the pipe's owner is not the goz service",
         "管道的所有者不是 goz 服务",
-    ),
-    (
-        "this gozd does not list the \"config\" feature",
-        "此 gozd 未提供“config”功能",
     ),
     ("gozd closed the connection", "gozd 关闭了连接"),
     ("gozd did not reply in time", "gozd 未及时响应"),

@@ -14,7 +14,8 @@
 //! and greyed. The database location, the multi-user database file name,
 //! the journal and Force Rebuild are Everything's own, with nothing in
 //! gozd to set: they are shown greyed, as Everything lays the page out.
-//! "Index exFAT and FAT32 volumes" is goz's own.
+//! What is goz's own, for exFAT and FAT32 volumes, is on a page below
+//! (`fat_volumes.rs`).
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -57,14 +58,12 @@ const FAST_EXTENSION: u16 = 1206;
 const FORCE_REBUILD: u16 = 1191;
 /// goz-gui's own: what the page says of gozd's settings.
 const NOTE: u16 = 1600;
-/// goz-gui's own: gozd's `index_fat_volumes`.
-const FAT_VOLUMES: u16 = 1601;
 
 /// The page's own message: the settings' source answered.
-const WM_LOADED: u32 = WM_APP + 423;
+pub(super) const WM_LOADED: u32 = WM_APP + 423;
 
-/// Each setting of gozd's and its check box.
-const SWITCHES: [(Key, u16); 12] = [
+/// Each setting shown here and its check box.
+const SWITCHES: [(Key, u16); 11] = [
     (Key::IndexRecentChanges, RECENT),
     (Key::FastSizeSort, FAST_SIZE),
     (Key::IndexFolderSize, FOLDER_SIZE),
@@ -76,7 +75,6 @@ const SWITCHES: [(Key, u16); 12] = [
     (Key::IndexAttributes, ATTRIBUTES),
     (Key::FastAttributesSort, FAST_ATTRIBUTES),
     (Key::FastExtensionSort, FAST_EXTENSION),
-    (Key::IndexFatVolumes, FAT_VOLUMES),
 ];
 
 /// Everything's own, with nothing in gozd to set: always greyed (their
@@ -114,7 +112,7 @@ enum Known {
 /// under way hears of its answer in place of the window it was started
 /// for.
 #[derive(Debug, Default)]
-struct Requests {
+pub(super) struct Requests<T> {
     /// The page's window as made now; 0 while there is none.
     page: usize,
     /// The number of the last request started (the first is 1).
@@ -122,10 +120,10 @@ struct Requests {
     /// The number of the latest request answered.
     answered: u64,
     /// That answer, until the page takes it.
-    answer: Option<Result<IndexConfig, String>>,
+    pub(super) answer: Option<Result<T, String>>,
 }
 
-impl Requests {
+impl<T> Requests<T> {
     /// A request starts: its number.
     fn start(&mut self) -> u64 {
         self.started += 1;
@@ -141,7 +139,7 @@ impl Requests {
     }
 
     /// Whether the last request started has not answered yet.
-    fn waiting(&self) -> bool {
+    pub(super) fn waiting(&self) -> bool {
         self.answered < self.started
     }
 
@@ -149,14 +147,14 @@ impl Requests {
     /// True when it must ask gozd. While a request is under way it waits
     /// for that answer instead: a read of its own could reach gozd before
     /// Apply's change and show the settings from before it.
-    fn made(&mut self, page: usize) -> bool {
+    pub(super) fn made(&mut self, page: usize) -> bool {
         self.page = page;
         !self.waiting()
     }
 
     /// The page's window `page` is going: no window hears of an answer
     /// until the page is made again.
-    fn gone(&mut self, page: usize) {
+    pub(super) fn gone(&mut self, page: usize) {
         if self.page == page {
             self.page = 0;
         }
@@ -164,7 +162,7 @@ impl Requests {
 
     /// Request `n` answered `got`. Kept unless a later request answered
     /// first; then the window to tell, if the page has one.
-    fn answered(&mut self, n: u64, got: Result<IndexConfig, String>) -> Option<usize> {
+    fn answered(&mut self, n: u64, got: Result<T, String>) -> Option<usize> {
         if n <= self.answered {
             return None;
         }
@@ -174,10 +172,49 @@ impl Requests {
     }
 }
 
+/// Runs `work` on `source` on a thread of its own, as the latest of the
+/// page's `requests`. Its answer is kept for the page (unless a later
+/// request's came first) and the page's window as made by then hears of it
+/// ([`WM_LOADED`]); then `then` runs with the rest of what `work` gave. `None`
+/// if no thread could be had.
+pub(super) fn request<A: Send + 'static, T: Send + 'static>(
+    source: &Arc<dyn IndexSettings>,
+    requests: &Arc<Mutex<Requests<A>>>,
+    work: impl FnOnce(&dyn IndexSettings) -> (Result<A, String>, T) + Send + 'static,
+    then: impl FnOnce(T) + Send + 'static,
+) -> Option<JoinHandle<()>> {
+    let source = Arc::clone(source);
+    let shared = Arc::clone(requests);
+    let n = lock(requests).start();
+    let spawned = std::thread::Builder::new()
+        .name("goz-index-settings".into())
+        .spawn(move || {
+            let (got, rest) = work(&*source);
+            let tell = lock(&shared).answered(n, got);
+            if let Some(page) = tell {
+                // No payload. A page gone since drops it, and the one made
+                // next asks again.
+                win::post_app(page as HWND, WM_LOADED, 0, 0);
+            }
+            then(rest);
+        });
+    match spawned {
+        Ok(thread) => Some(thread),
+        Err(_) => {
+            lock(requests).unstart(n);
+            None
+        }
+    }
+}
+
+pub(super) fn lock<A>(requests: &Mutex<Requests<A>>) -> MutexGuard<'_, Requests<A>> {
+    requests.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(super) struct Indexes {
     source: Arc<dyn IndexSettings>,
     /// The page's requests, shared with their threads.
-    requests: Arc<Mutex<Requests>>,
+    requests: Arc<Mutex<Requests<IndexConfig>>>,
     /// The settings as gozd has them (what Apply changes from).
     loaded: Cell<Option<IndexConfig>>,
 }
@@ -195,45 +232,16 @@ impl Indexes {
         }
     }
 
-    fn requests(&self) -> MutexGuard<'_, Requests> {
-        self.requests.lock().unwrap_or_else(|e| e.into_inner())
+    fn requests(&self) -> MutexGuard<'_, Requests<IndexConfig>> {
+        lock(&self.requests)
     }
 
-    /// Runs `work` on the source on a thread of its own, as the page's
-    /// latest request. Its answer is kept for the page (unless a later
-    /// request's came first) and the page's window as made by then hears
-    /// of it; then `then` runs with the rest of what `work` gave. `None` if
-    /// no thread could be had.
     fn request<T: Send + 'static>(
         &self,
         work: impl FnOnce(&dyn IndexSettings) -> (Result<IndexConfig, String>, T) + Send + 'static,
         then: impl FnOnce(T) + Send + 'static,
     ) -> Option<JoinHandle<()>> {
-        let source = Arc::clone(&self.source);
-        let requests = Arc::clone(&self.requests);
-        let n = self.requests().start();
-        let spawned = std::thread::Builder::new()
-            .name("goz-index-settings".into())
-            .spawn(move || {
-                let (got, rest) = work(&*source);
-                let tell = requests
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .answered(n, got);
-                if let Some(page) = tell {
-                    // No payload. A page gone since drops it, and the one
-                    // made next asks again.
-                    win::post_app(page as HWND, WM_LOADED, 0, 0);
-                }
-                then(rest);
-            });
-        match spawned {
-            Ok(thread) => Some(thread),
-            Err(_) => {
-                self.requests().unstart(n);
-                None
-            }
-        }
+        request(&self.source, &self.requests, work, then)
     }
 
     /// Asks the source; the page hears when it said.
@@ -508,14 +516,6 @@ impl Page for Indexes {
             0,
             (0, 162, 59, 14),
         )
-        .control(
-            Class::Button,
-            "Index exFAT and FAT32 &volumes",
-            FAT_VOLUMES,
-            check,
-            0,
-            (right_x, 164, right_w, 10),
-        )
         .control(Class::Static, "", NOTE, SS_LEFT, 0, (0, 182, 257, 50));
     }
 
@@ -599,6 +599,8 @@ impl Page for Indexes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::indexes::Volume;
+    use goz_core::proto::VolumeChange;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
@@ -634,9 +636,17 @@ mod tests {
             }
             Ok("changed".into())
         }
+
+        fn volumes(&self) -> Result<Vec<Volume>, String> {
+            Ok(Vec::new())
+        }
+
+        fn change_volume(&self, _name: &str, _change: &VolumeChange) -> Result<String, String> {
+            Ok(String::new())
+        }
     }
 
-    fn answered(r: &mut Requests, n: u64, c: IndexConfig) -> Option<usize> {
+    fn answered(r: &mut Requests<IndexConfig>, n: u64, c: IndexConfig) -> Option<usize> {
         r.answered(n, Ok(c))
     }
 
@@ -733,9 +743,14 @@ mod tests {
 
     #[test]
     fn every_setting_has_its_switch_once() {
+        let fat = super::super::fat_volumes::SWITCHES;
         for k in Key::ALL {
             assert_eq!(
-                SWITCHES.iter().filter(|&&(key, _)| key == k).count(),
+                SWITCHES
+                    .iter()
+                    .chain(&fat)
+                    .filter(|&&(key, _)| key == k)
+                    .count(),
                 1,
                 "{k:?}"
             );

@@ -370,7 +370,8 @@ impl Run {
                 if i == 0 {
                     self.total.store(total, Ordering::Relaxed);
                 }
-                for row in page {
+                // Nothing of a volume that is not attached can be read.
+                for row in page.into_iter().filter(|r| !r.offline) {
                     if !several {
                         order.push(row);
                         found_by.push(1);
@@ -555,6 +556,7 @@ impl Run {
             incomplete: state == RUNNING,
             metadata_pending: false,
             total_size,
+            offline: Vec::new(),
             elapsed,
         }
     }

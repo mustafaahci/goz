@@ -51,6 +51,8 @@ pub struct Model {
     pub metadata_pending: bool,
     /// The summed size of every matching file, once gozd said.
     pub total_size: Option<u64>,
+    /// The volumes searched that are not attached.
+    pub offline: Vec<goz_core::proto::OfflineVolume>,
     pub elapsed: Option<Duration>,
     pub failure: Option<(Failure, String)>,
     /// Why gozd refused a block after the first (its time budget ran out,
@@ -96,6 +98,7 @@ impl Model {
             incomplete: false,
             metadata_pending: false,
             total_size: None,
+            offline: Vec::new(),
             elapsed: None,
             failure: None,
             partial_failure: None,
@@ -126,6 +129,7 @@ impl Model {
         self.incomplete = false;
         self.metadata_pending = false;
         self.total_size = None;
+        self.offline.clear();
         self.failure = None;
         self.partial_failure = None;
     }
@@ -401,6 +405,7 @@ mod tests {
             mtime: None,
             ctime: None,
             is_dir,
+            offline: false,
             icon: Cell::new(0),
             more: Default::default(),
             asked: Default::default(),

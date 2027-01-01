@@ -18,7 +18,8 @@
 use std::sync::Mutex;
 
 use goz_core::proto::{
-    ConfigChange, IndexConfig, PROTO_VERSION, QueryRequest, Request, Response, feature,
+    ConfigChange, DaemonStatus, FatVolume, IndexConfig, PROTO_VERSION, QueryRequest, Request,
+    Response, VolumeChange, feature,
 };
 use goz_core::types::{SortKey, SortSpec};
 use windows_sys::Win32::Foundation::HWND;
@@ -124,7 +125,8 @@ pub(super) fn query_request(query: String, ask: &Ask, features: &[String]) -> Re
         want_atime: want.atime,
         want_attrib: want.attrib,
         want_rtime: want.rtime,
-        include_offline: false,
+        // gozd has none to search unless its options say so.
+        include_offline: lists(features, feature::OFFLINE_VOLUMES),
     })
 }
 
@@ -154,23 +156,64 @@ fn greeted(shared: &Shared, identify: bool) -> Result<(Pipe, Vec<String>), Failu
 /// token: gozd judges a change of its options by the token the connection
 /// carries (W9R-1), and an anonymous one shows it none.
 fn identifies(request: &Request) -> bool {
-    matches!(request, Request::SetConfig(_))
+    matches!(
+        request,
+        Request::SetConfig(_) | Request::ChangeVolume { .. }
+    )
 }
 
-/// Sends `request` on a connection of its own and reads gozd's settings
-/// back.
-fn config_request(request: &Request) -> Result<IndexConfig, String> {
+/// Sends `request` on a connection of its own, if gozd lists the `needed`
+/// feature, and reads its answer.
+fn request_once(request: &Request, needed: &str) -> Result<Response, String> {
     let stop = Stop::new();
     let (mut pipe, features) =
         greeted(&stop.0, identifies(request)).map_err(|f| failure_text(&f))?;
-    if !lists(&features, feature::CONFIG) {
-        return Err(crate::text::tr("this gozd does not list the \"config\" feature").into());
+    if !lists(&features, needed) {
+        return Err(crate::text::fmt(
+            "this gozd does not list the \"{}\" feature",
+            &[&needed],
+        ));
     }
     pipe.send(request).map_err(|e| io_text(&e))?;
     match pipe.response(&stop.0, None).map_err(|e| io_text(&e))? {
-        Response::Config(config) => Ok(config),
         Response::Error { message, .. } => Err(message),
-        _ => Err(crate::text::tr("unexpected reply from gozd").into()),
+        answer => Ok(answer),
+    }
+}
+
+fn unexpected<T>() -> Result<T, String> {
+    Err(crate::text::tr("unexpected reply from gozd").into())
+}
+
+fn config_request(request: &Request) -> Result<IndexConfig, String> {
+    match request_once(request, feature::CONFIG)? {
+        Response::Config(config) => Ok(config),
+        _ => unexpected(),
+    }
+}
+
+fn volumes_request(request: &Request) -> Result<Vec<FatVolume>, String> {
+    match request_once(request, feature::CHOOSE_VOLUMES)? {
+        Response::Volumes { volumes } => Ok(volumes),
+        _ => unexpected(),
+    }
+}
+
+/// The exFAT and FAT32 volumes gozd knows (`Volumes`).
+pub fn fat_volumes() -> Result<Vec<FatVolume>, String> {
+    volumes_request(&Request::Volumes)
+}
+
+/// Changes one of them (`ChangeVolume`), refused as [`set_config`] is.
+pub fn change_volume(volume: String, change: VolumeChange) -> Result<Vec<FatVolume>, String> {
+    volumes_request(&Request::ChangeVolume { volume, change })
+}
+
+/// How each volume's index stands (`Status`).
+pub fn index_status() -> Result<DaemonStatus, String> {
+    match request_once(&Request::Status, feature::CONFIG)? {
+        Response::Status(status) => Ok(status),
+        _ => unexpected(),
     }
 }
 

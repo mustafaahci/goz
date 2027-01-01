@@ -200,11 +200,18 @@ impl App {
         if self.fetch_first(Then::Delete { permanent }) {
             return;
         }
-        let held = self.selected_held();
+        let mut held = self.selected_held();
+        let selected = lv::selected_count(self.list);
+        {
+            let m = self.model.borrow();
+            held.retain(|&i| m.peek(i).is_some_and(|r| !r.offline));
+        }
         if held.is_empty() {
+            if selected > 0 {
+                self.note_partial(Act::Delete, 0, selected);
+            }
             return;
         }
-        let selected = lv::selected_count(self.list);
         let (paths, next) = {
             let m = self.model.borrow();
             let path = |i: usize| m.peek(i).map(|r| &*r.path);
@@ -242,7 +249,7 @@ impl App {
             .or_else(|| held.first().copied())?;
         let only = lv::selected_count(self.list) == 1;
         let m = self.model.borrow();
-        let row = m.peek(at)?;
+        let row = m.peek(at).filter(|r| !r.offline)?;
         paste_folder(&row.path, row.is_dir, only)
     }
 
@@ -446,7 +453,8 @@ impl App {
             .or_else(|| held.first().copied());
         let row = at.and_then(|i| {
             let m = self.model.borrow();
-            m.peek(i).map(|r| (i, r.path.to_vec()))
+            let row = m.peek(i).filter(|r| !r.offline);
+            row.map(|r| (i, r.path.to_vec()))
         });
         let Some((index, path)) = row.filter(|(_, path)| renamable(path)) else {
             beep();

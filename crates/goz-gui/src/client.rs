@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use goz_core::proto::{
-    DaemonStatus, FrameDecoder, MAX_SERVER_FRAME, PIPE_NAME, PROTO_VERSION, QueryRequest, Request,
-    Response, ResultItem, decode_response_frame, encode_request,
+    DaemonStatus, FrameDecoder, MAX_SERVER_FRAME, OfflineVolume, PIPE_NAME, PROTO_VERSION,
+    QueryRequest, Request, Response, ResultItem, decode_response_frame, encode_request,
 };
 use goz_core::types::{SortDir, SortSpec};
 use windows_sys::Win32::Foundation::{
@@ -36,8 +36,8 @@ use crate::win::sync::Event;
 mod w9;
 use w9::{Ask, query_request};
 pub use w9::{
-    WATCH_CHANGED, WATCH_OFF, WATCH_ON, Watcher, features, get_config, has_feature, set_config,
-    sort_feature, wire_sort,
+    WATCH_CHANGED, WATCH_OFF, WATCH_ON, Watcher, change_volume, fat_volumes, features, get_config,
+    has_feature, index_status, set_config, sort_feature, wire_sort,
 };
 
 /// Rows per request. A screen shows a few dozen, so one block covers a lot of
@@ -214,6 +214,10 @@ pub struct Row {
     /// Date created (a file list's, wave 5; gozd sends none).
     pub ctime: Option<i64>,
     pub is_dir: bool,
+    /// It is on a volume that is not attached, and `path` says so before the
+    /// path it had there: nothing opens it, as another disk can have the
+    /// letter now.
+    pub offline: bool,
     /// Index into the system image list, or one of the `icons::` states.
     pub icon: Cell<i32>,
     /// Wave 9: its attributes, date accessed, date recently changed and
@@ -259,12 +263,24 @@ impl Row {
     /// wave 9 columns (`asked`, only while gozd lists "columns"), their
     /// values come with it and the disk is not asked; otherwise the disk is
     /// read for the rows drawn, as before (`crate::props`).
-    fn from_item(item: ResultItem, asked: crate::props::Want) -> Row {
-        let path: Box<[u16]> = match item.path_u16 {
-            Some(units) => units.into(),
-            None => item.path.encode_utf16().collect(),
+    /// Which of the page's volumes that are not attached (`offline`) it is
+    /// on, the item says.
+    fn from_item(item: ResultItem, asked: crate::props::Want, offline: &[OfflineVolume]) -> Row {
+        let on = item.offline.map(|i| offline.get(usize::from(i)));
+        let mut path: Vec<u16> = match on {
+            Some(volume) => {
+                let name = volume.map_or("?", OfflineVolume::name);
+                let mark = crate::text::fmt("[not attached: {}] ", &[&name]);
+                mark.encode_utf16().collect()
+            }
+            None => Vec::new(),
         };
-        let mut row = Row::new(path, item.size, item.mtime_ft, item.is_dir);
+        match item.path_u16 {
+            Some(units) => path.extend(units),
+            None => path.extend(item.path.encode_utf16()),
+        }
+        let mut row = Row::new(path.into(), item.size, item.mtime_ft, item.is_dir);
+        row.offline = on.is_some();
         if asked != crate::props::Want::default() {
             row.ctime = item.ctime_ft.filter(|_| asked.ctime);
             row.more.set(crate::props::More::given(
@@ -297,6 +313,7 @@ impl Row {
             mtime,
             ctime: None,
             is_dir,
+            offline: false,
             icon: Cell::new(crate::icons::UNSET),
             more: Cell::new(crate::props::More::default()),
             asked: crate::props::Want::default(),
@@ -335,6 +352,8 @@ pub enum Reply {
         metadata_pending: bool,
         /// The summed size of every matching file; only block 0 asks.
         total_size: Option<u64>,
+        /// The volumes searched that are not attached.
+        offline: Vec<OfflineVolume>,
         elapsed: Duration,
     },
     Failed {
@@ -613,7 +632,7 @@ pub fn stream_range(
                 let items = p
                     .items
                     .into_iter()
-                    .map(|item| Row::from_item(item, asked))
+                    .map(|item| Row::from_item(item, asked, &p.offline))
                     .collect();
                 match page(items, p.total) {
                     Err(why) => return Streamed::Failed(Failure::Other(why)),
@@ -909,7 +928,7 @@ fn fetch_block(
         let asked = w9::wire_want(search.want, true, &features());
         let mut rows = Vec::new();
         let (mut total, mut incomplete, mut pending) = (0, false, false);
-        let mut total_size = None;
+        let (mut total_size, mut offline) = (None, Vec::new());
         let outcome = pipe.send(&request).and_then(|()| {
             loop {
                 match pipe.response(shared, Some(epoch))? {
@@ -921,8 +940,9 @@ fn fetch_block(
                         rows.extend(
                             page.items
                                 .into_iter()
-                                .map(|item| Row::from_item(item, asked)),
+                                .map(|item| Row::from_item(item, asked, &page.offline)),
                         );
+                        offline = page.offline;
                         if !page.more {
                             break Ok(None);
                         }
@@ -948,6 +968,7 @@ fn fetch_block(
                     incomplete,
                     metadata_pending: pending,
                     total_size,
+                    offline,
                     elapsed: started.elapsed(),
                 });
             }
@@ -1009,6 +1030,7 @@ fn list_block(
                 incomplete: !m.complete,
                 metadata_pending: false,
                 total_size: (block == 0).then_some(m.total_size),
+                offline: Vec::new(),
                 elapsed: started.elapsed(),
             })
         }
@@ -1446,6 +1468,30 @@ mod tests {
         // Another search's blocks are its own business.
         assert_eq!(trim_jobs(&mut jobs, 7, |_| false), Vec::<u32>::new());
         assert_eq!(jobs.len(), 5);
+    }
+
+    /// Nothing can take the row's path for one of the disk that has the letter
+    /// now.
+    #[test]
+    fn a_row_of_a_volume_not_attached_has_no_path_of_its_own() {
+        let volumes = [OfflineVolume {
+            label: "Photos".into(),
+            ..OfflineVolume::default()
+        }];
+        let item = |offline| ResultItem {
+            path: r"X:\a\b.txt".into(),
+            offline,
+            ..ResultItem::default()
+        };
+        let row = |offline| Row::from_item(item(offline), Default::default(), &volumes);
+        let text = |units: &[u16]| String::from_utf16_lossy(units);
+        assert_eq!(text(&row(None).path), r"X:\a\b.txt");
+        assert!(!row(None).offline);
+        let away = row(Some(0));
+        assert!(away.offline);
+        assert_eq!(text(&away.path), r"[not attached: Photos] X:\a\b.txt");
+        assert_eq!(text(away.name()), "b.txt");
+        assert_eq!(text(&row(Some(7)).path), r"[not attached: ?] X:\a\b.txt");
     }
 
     #[test]
