@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.1] - 2027-01-01
+
 ### Fixed
 
 - Options → Indexes → FAT Volumes: applying any change on the page also set "Check all folders every" from 0 (only when needed) to 1, so every folder was read again each hour. If yours says 1 and you did not choose it, set it back to 0.
@@ -85,7 +87,8 @@ The first release: a native Windows front end for [goz](https://github.com/musta
 - Settings in `%APPDATA%\goz-gui`, or beside the exe for portable use (a `goz-gui.ini` there with `app_data=0`).
 - With gozd v0.7.0 or newer: live results from gozd's change notifications instead of polling; Date Created, Date Accessed, Attributes and Date Recently Changed columns and sorting by them; folder sizes; Options → Indexes; and Everything 1.5's search syntax (OR, NOT, groups, modifiers, macros), with `content:` terms anywhere in it.
 
-[Unreleased]: https://github.com/mustafaahci/goz/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/mustafaahci/goz/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/mustafaahci/goz/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/mustafaahci/goz/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/mustafaahci/goz/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/mustafaahci/goz/compare/goz-gui-v0.2.0...v0.8.0
