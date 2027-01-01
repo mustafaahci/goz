@@ -343,16 +343,19 @@ impl FatVolumes {
             Err(why) => {
                 self.show_list(page, &[]);
                 *self.known.borrow_mut() = None;
-                self.refill.set(true);
+                // What the user set and did not apply stays for when it answers.
                 set_text(page, NOTE, &why);
                 self.update_enabled(page);
                 return;
             }
         };
         self.show_list(page, &known.volumes);
-        if self.refill.take() {
+        let refill = self.refill.take();
+        if refill {
             self.edits.borrow_mut().clear();
             self.show_config(page, &known.config);
+        }
+        if refill || self.known.borrow().is_none() {
             let note = "These are gozd's settings, for every user of this computer; changing them takes goz-gui run as administrator.";
             set_text(page, NOTE, crate::text::tr(note));
         }
@@ -711,6 +714,28 @@ mod tests {
         );
         v.fat.saved_ft = Some(134_000_000_000_000_000);
         assert!(state_of(&v).starts_with("Not attached, saved "));
+    }
+
+    /// gozd not answering once takes nothing from what was set on the page.
+    #[test]
+    fn an_edit_outlives_a_failed_answer() {
+        let page = FatVolumes::new();
+        let none = std::ptr::null_mut();
+        page.answered(none, Ok(Known::default()));
+        let edit = Edit {
+            guid: "guid".into(),
+            serial: 1,
+            choice: VolumeChoice::Include,
+            folders: "DCIM".into(),
+        };
+        page.edits.borrow_mut().push(edit.clone());
+        page.answered(none, Err("no answer".into()));
+        assert!(page.known.borrow().is_none());
+        page.answered(none, Ok(Known::default()));
+        assert_eq!(*page.edits.borrow(), [edit]);
+        page.refill.set(true);
+        page.answered(none, Ok(Known::default()));
+        assert!(page.edits.borrow().is_empty(), "applied");
     }
 
     /// Only what differs is sent; folders count while the volume is indexed
