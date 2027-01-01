@@ -539,7 +539,7 @@ impl Page for FatVolumes {
             for (key, id) in SWITCHES {
                 new.set(key, checked(page, id));
             }
-            new.rescan_hours = crate::options::days(&text(page, HOURS), new.rescan_hours);
+            new.rescan_hours = hours(&text(page, HOURS), new.rescan_hours);
             let volumes: Vec<_> = known
                 .volumes
                 .iter()
@@ -627,10 +627,22 @@ impl Page for FatVolumes {
     }
 }
 
+/// Hours as typed, 0 for never; `fallback` if not a number.
+fn hours(text: &str, fallback: u32) -> u32 {
+    text.trim().parse().unwrap_or(fallback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use goz_core::proto::{FatVolume, VolumeStatus, WalkInfo};
+
+    #[test]
+    fn no_hours_stay_none() {
+        assert_eq!(hours("0", 24), 0);
+        assert_eq!(hours(" 24 ", 0), 24);
+        assert_eq!(hours("", 24), 24);
+    }
 
     fn volume() -> Volume {
         Volume {

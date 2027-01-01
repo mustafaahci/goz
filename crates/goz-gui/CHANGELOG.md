@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Options → Indexes → FAT Volumes: applying any change on the page also set "Check all folders every" from 0 (only when needed) to 1, so every folder was read again each hour. If yours says 1 and you did not choose it, set it back to 0.
 - A very large `fat_rescan_hours` made gozd read every folder without end.
 
 ## [0.10.0] - 2027-01-01
